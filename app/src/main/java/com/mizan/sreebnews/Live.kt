@@ -150,14 +150,29 @@ class LiveController(private val ctx: Context) {
         return p
     }
 
+    fun updateSurfaceSize(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        try {
+            vlcPlayer?.let { mp ->
+                mp.vlcVout.setWindowSize(w, h)
+                mp.aspectRatio = null
+                mp.scale = 0f
+            }
+        } catch (_: Throwable) { }
+    }
+
     fun attachSurface(view: SurfaceView) {
+        if (surface === view) {
+            updateSurfaceSize(view.width, view.height)
+            return
+        }
+        try { vlcPlayer?.vlcVout?.detachViews() } catch (_: Throwable) { }
         surface = view
         try {
             vlcPlayer?.let {
                 it.vlcVout.setVideoView(view)
                 it.vlcVout.attachViews()
-                if (view.width > 0 && view.height > 0)
-                    it.vlcVout.setWindowSize(view.width, view.height)
+                updateSurfaceSize(view.width, view.height)
             }
         } catch (_: Throwable) { }
     }
@@ -195,6 +210,7 @@ class LiveController(private val ctx: Context) {
                 mp.media = media
                 media.release()
                 mp.volume = if (muted) 0 else volume
+                surface?.let { sv -> updateSurfaceSize(sv.width, sv.height) }
                 mp.play()
                 engineName = "libVLC"
                 return
@@ -334,7 +350,29 @@ fun LiveSurface(controller: LiveController) {
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 SurfaceView(context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
                     isFocusable = false
+                    addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+                        controller.updateSurfaceSize(right - left, bottom - top)
+                    }
+                    holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                            controller.attachSurface(this@apply)
+                            controller.updateSurfaceSize(width, height)
+                        }
+                        override fun surfaceChanged(
+                            holder: android.view.SurfaceHolder,
+                            format: Int,
+                            width: Int,
+                            height: Int,
+                        ) {
+                            controller.updateSurfaceSize(width, height)
+                        }
+                        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) { }
+                    })
                     controller.attachSurface(this)
                 }
             },

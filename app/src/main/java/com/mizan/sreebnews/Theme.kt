@@ -320,7 +320,6 @@ fun BoxScope.BottomScrim() {
 // Thumbnail cache: memory LRU + disk, downsampled to TV card size.
 // v1.2 re-downloaded and full-decoded every thumbnail on every launch.
 private val imageCache = LruCache<String, ImageBitmap>(96)
-private val blurImageCache = LruCache<String, ImageBitmap>(24)
 
 private fun decodeDownsampledBitmap(bytes: ByteArray, maxPx: Int = 640): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -337,56 +336,6 @@ private fun decodeDownsampledBitmap(bytes: ByteArray, maxPx: Int = 640): Bitmap?
 
 private fun decodeDownsampled(bytes: ByteArray, maxPx: Int = 640): ImageBitmap? =
     decodeDownsampledBitmap(bytes, maxPx)?.asImageBitmap()
-
-private fun boxBlurBitmap(src: Bitmap, radius: Int = 8): Bitmap {
-    val w = src.width
-    val h = src.height
-    if (w < 2 || h < 2 || radius < 1) return src
-    val pix = IntArray(w * h)
-    val tmp = IntArray(w * h)
-    src.getPixels(pix, 0, w, 0, 0, w, h)
-    val div = radius * 2 + 1
-    repeat(2) {
-        for (y in 0 until h) {
-            var rSum = 0; var gSum = 0; var bSum = 0
-            val rowOff = y * w
-            for (dx in -radius..radius) {
-                val c = pix[rowOff + dx.coerceIn(0, w - 1)]
-                rSum += (c ushr 16) and 0xFF
-                gSum += (c ushr 8) and 0xFF
-                bSum += c and 0xFF
-            }
-            for (x in 0 until w) {
-                tmp[rowOff + x] = (0xFF shl 24) or
-                    ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                val add = pix[rowOff + (x + radius + 1).coerceIn(0, w - 1)]
-                val rem = pix[rowOff + (x - radius).coerceIn(0, w - 1)]
-                rSum += ((add ushr 16) and 0xFF) - ((rem ushr 16) and 0xFF)
-                gSum += ((add ushr 8) and 0xFF) - ((rem ushr 8) and 0xFF)
-                bSum += (add and 0xFF) - (rem and 0xFF)
-            }
-        }
-        for (x in 0 until w) {
-            var rSum = 0; var gSum = 0; var bSum = 0
-            for (dy in -radius..radius) {
-                val c = tmp[dy.coerceIn(0, h - 1) * w + x]
-                rSum += (c ushr 16) and 0xFF
-                gSum += (c ushr 8) and 0xFF
-                bSum += c and 0xFF
-            }
-            for (y in 0 until h) {
-                pix[y * w + x] = (0xFF shl 24) or
-                    ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                val add = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
-                val rem = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
-                rSum += ((add ushr 16) and 0xFF) - ((rem ushr 16) and 0xFF)
-                gSum += ((add ushr 8) and 0xFF) - ((rem ushr 8) and 0xFF)
-                bSum += (add and 0xFF) - (rem and 0xFF)
-            }
-        }
-    }
-    return Bitmap.createBitmap(pix, w, h, Bitmap.Config.ARGB_8888)
-}
 
 private fun fetchThumbBytes(ctx: android.content.Context, url: String): ByteArray? {
     val dir = java.io.File(ctx.cacheDir, "thumbs").apply { mkdirs() }
@@ -409,35 +358,6 @@ private fun cacheThumbIfValid(ctx: android.content.Context, url: String, bytes: 
     val file = java.io.File(dir, url.hashCode().toUInt().toString(16) + ".img")
     if (!file.exists()) {
         try { file.writeBytes(bytes) } catch (_: Exception) { }
-    }
-}
-
-/** Fanous ArtBackdrop-style blurred full-screen backdrop with 700ms HeroFade crossfade. */
-@Composable
-fun BlurredBackdropImage(url: String, modifier: Modifier = Modifier) {
-    val ctx = androidx.compose.ui.platform.LocalContext.current
-    Crossfade(targetState = url, animationSpec = tween(700), label = "backdropFade") { targetUrl ->
-        var bmp by remember(targetUrl) { mutableStateOf(blurImageCache.get(targetUrl)) }
-        LaunchedEffect(targetUrl) {
-            if (targetUrl.isBlank() || bmp != null) return@LaunchedEffect
-            val loaded = withContext(Dispatchers.IO) {
-                try {
-                    val bytes = fetchThumbBytes(ctx, targetUrl) ?: return@withContext null
-                    val small = decodeDownsampledBitmap(bytes, maxPx = 160) ?: return@withContext null
-                    cacheThumbIfValid(ctx, targetUrl, bytes)
-                    withContext(Dispatchers.Default) {
-                        boxBlurBitmap(small, radius = 8).asImageBitmap()
-                    }
-                } catch (_: Exception) { null }
-            }
-            if (loaded != null) {
-                blurImageCache.put(targetUrl, loaded)
-                bmp = loaded
-            }
-        }
-        val b = bmp
-        if (b != null) Image(b, null, modifier, contentScale = ContentScale.Crop)
-        else Box(modifier.background(Noir.Ink))
     }
 }
 

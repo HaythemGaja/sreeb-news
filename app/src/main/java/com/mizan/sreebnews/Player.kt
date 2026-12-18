@@ -502,7 +502,7 @@ private class FullscreenChromeClient(
         Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
 }
 
-fun embedHtml(videoId: String, host: String, muted: Boolean = false, startSeconds: Double = 0.0, unmuteOnPlay: Boolean = false): String {
+fun embedHtml(videoId: String, host: String, muted: Boolean = false, startSeconds: Double = 0.0, unmuteOnPlay: Boolean = false, ccEnabled: Boolean = false): String {
     val safeId = safeYtId(videoId)
     return """
 <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -515,18 +515,18 @@ fun embedHtml(videoId: String, host: String, muted: Boolean = false, startSecond
 iframe{width:100%;height:100%;border:0}</style>
 <script src="https://www.youtube.com/iframe_api"></script></head>
 <body><div id="p"></div><script>
-var player; window.wantSound=${if (unmuteOnPlay) 1 else 0};
+var player; window.wantSound=${if (unmuteOnPlay) 1 else 0}; window.wantCc=${if (ccEnabled) 1 else 0};
 function onYouTubeIframeAPIReady(){
   player = new YT.Player('p',{
     host:'$host',
     width:'100%', height:'100%',
     videoId: window.pendingId || '$safeId',
     playerVars:{autoplay:1,mute:${if (muted) 1 else 0},controls:0,rel:0,playsinline:1,fs:1,start:${startSeconds.toInt()},
-      modestbranding:1,iv_load_policy:3},
+      cc_load_policy:${if (ccEnabled) 1 else 0},modestbranding:1,iv_load_policy:3},
     events:{
       onReady:function(e){ ${if (muted) "e.target.mute();" else "e.target.unMute();e.target.setVolume(100);"} var cur=e.target.getVideoData?e.target.getVideoData().video_id:''; if(window.pendingId && window.pendingId!==cur){ e.target.loadVideoById(window.pendingId); } else { e.target.playVideo(); }
         setInterval(function(){ try{ Android.onDuration(player.getDuration()||0); if(Android.onPosition)Android.onPosition(player.getCurrentTime()||0,player.getDuration()||0); }catch(x){} },1000); },
-      onStateChange:function(e){ Android.onState(e.data); if(e.data===1){ if(window.wantSound){ try{player.unMute();player.setVolume(100);}catch(x){} } if(window.desiredRate){ try{player.setPlaybackRate(window.desiredRate);}catch(x){} } } if(e.data===0){ Android.onEnded(); } },
+      onStateChange:function(e){ Android.onState(e.data); if(e.data===1){ if(window.wantSound){ try{player.unMute();player.setVolume(100);}catch(x){} } if(window.desiredRate){ try{player.setPlaybackRate(window.desiredRate);}catch(x){} } try{ if(window.wantCc){player.loadModule('captions');}else{player.unloadModule('captions');} }catch(x){} } if(e.data===0){ Android.onEnded(); } },
       onError:function(e){ Android.onError(e.data); }
     }});
 }
@@ -544,10 +544,11 @@ function onYouTubeIframeAPIReady(){
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
+fun HomePlayer(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                 appActive: Boolean = true, queueSize: Int = 1,
                 muted: Boolean = false,
                 playbackRate: Float = 1f,
+                ccEnabled: Boolean = false,
                 onWatched: (Clip) -> Unit = {},
                 onAdvance: () -> Unit) {
     val webRef = remember { mutableStateOf<WebView?>(null) }
@@ -559,7 +560,7 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
     // v1.11 fail -> next: advance on every preview error, bounded by
     // queue size consecutive failures (whole queue failed = stop).
     var heroFails by remember { mutableIntStateOf(0) }
-    var hasStarted by remember(clip.videoId) { mutableStateOf(false) }
+    val hasStartedState = remember { mutableStateOf(false) }
     LaunchedEffect(appActive) {
         val w = webRef.value ?: return@LaunchedEffect
         if (!appActive) w.onPause() else w.onResume()
@@ -614,7 +615,7 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                                 "hero state=$state variant=$variant")
                             if (state == 1 || state == 3) {
                                 post {
-                                    hasStarted = true
+                                    hasStartedState.value = true
                                     if (state == 1) heroFails = 0
                                 }
                             }
@@ -629,7 +630,7 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                     else "https://www.youtube-nocookie.com"
                     loadedIdRef.value = safeYtId(clip.videoId)
                     loadDataWithBaseURL(host,
-                        embedHtml(clip.videoId, host, muted = muted, unmuteOnPlay = !muted),
+                        embedHtml(clip.videoId, host, muted = muted, unmuteOnPlay = !muted, ccEnabled = ccEnabled),
                         "text/html", "utf-8", null)
                     onResume()
                 }
@@ -662,6 +663,16 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                 muteCmd + "player.loadVideoById('$id');}" +
                 "else{window.pendingId='$id';}", null)
     }
+    // Sync closed captions (CC) show/hide into the YouTube iframe player.
+    LaunchedEffect(ccEnabled, clip.videoId) {
+        val w = webRef.value ?: return@LaunchedEffect
+        val flag = if (ccEnabled) 1 else 0
+        val ccCmd = if (ccEnabled) "player.loadModule('captions');" else "player.unloadModule('captions');"
+        w.evaluateJavascript(
+            "window.wantCc=$flag;if(window.player){try{$ccCmd}catch(x){}}",
+            null,
+        )
+    }
     // Sync playback speed into the YouTube iframe player.
     LaunchedEffect(playbackRate, clip.videoId) {
         val w = webRef.value ?: return@LaunchedEffect
@@ -672,8 +683,9 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
     }
     // If a clip fails to start playing/buffering within 12s, move to the next clip.
     LaunchedEffect(clip.videoId) {
+        hasStartedState.value = false
         delay(12_000)
-        if (!hasStarted && appActive) {
+        if (!hasStartedState.value && appActive) {
             heroFails++
             val stop = heroFails >= queueSize.coerceAtLeast(1)
             Log.w("SreebPlayer",

@@ -738,6 +738,12 @@ class LogicTest {
         assertEquals(1, counts["weather"])
         assertEquals(1, counts["science"])
         assertEquals(0, counts["health"])
+        // Watched History: most-recently-watched first, count matches.
+        prefs.watched = mutableSetOf("w1", "p1")
+        prefs.watchedOrder = mutableListOf("p1", "w1")
+        assertEquals(listOf("w1", "p1"),
+            Logic.categoryQueue(pool, prefs, "watched", now).map { it.videoId })
+        assertEquals(2, Logic.categoryCounts(pool, prefs)["watched"])
     }
 
     @Test fun continuousQueueRecyclesOldestWatched() {
@@ -973,8 +979,14 @@ class LogicTest {
 
     @Test fun homeButtonGraphMatchesSinglePlayerOrder() {
         assertEquals("home-next", Logic.homeButtonNeighbor("home-play", 1, false))
-        assertEquals("home-refresh", Logic.homeButtonNeighbor("home-next", 1, false))
-        assertEquals("home-next", Logic.homeButtonNeighbor("home-refresh", -1, false))
+        // CC and Speed sit between Next and Refresh in news mode.
+        assertEquals("home-cc", Logic.homeButtonNeighbor("home-next", 1, false))
+        assertEquals("home-speed", Logic.homeButtonNeighbor("home-cc", 1, false))
+        assertEquals("home-refresh", Logic.homeButtonNeighbor("home-speed", 1, false))
+        assertEquals("home-speed", Logic.homeButtonNeighbor("home-refresh", -1, false))
+        // Live mode hides CC/Speed: Next <-> Refresh directly.
+        assertEquals("home-refresh", Logic.homeButtonNeighbor("home-next", 1, false, liveMode = true))
+        assertEquals("home-next", Logic.homeButtonNeighbor("home-refresh", -1, false, liveMode = true))
         // Ends clamp, never wrap or fall off the row.
         assertEquals("home-play", Logic.homeButtonNeighbor("home-play", -1, false))
         assertEquals("home-refresh", Logic.homeButtonNeighbor("home-refresh", 1, false))

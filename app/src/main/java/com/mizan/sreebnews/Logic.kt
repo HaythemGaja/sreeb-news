@@ -893,7 +893,7 @@ object Logic {
      *  keyword classification (EN+AR). A clip is in All plus every
      *  category it matches; unclassified clips are in All only. */
     val categories = listOf(
-        "all" to "All", "recent" to "Recently Added", "local" to "Local", "national" to "National",
+        "all" to "All", "recent" to "Recently Added", "watched" to "Watched History", "local" to "Local", "national" to "National",
         "world" to "World", "politics" to "Politics",
         "science" to "Science", "tech" to "Tech",
         "weather" to "Weather", "business" to "Business",
@@ -1036,6 +1036,8 @@ object Logic {
                 counts[cat] = (counts[cat] ?: 0) + 1
         }
         counts["recent"] = counts["all"] ?: 0
+        counts["watched"] = pool.distinctBy { it.videoId }
+            .count { it.videoId in prefs.watched && isEligibleSource(it.sourceId, prefs) }
         return counts
     }
 
@@ -1052,6 +1054,21 @@ object Logic {
             return pool.distinctBy { it.videoId }
                 .filter { it.videoId !in excludeIds && isEligibleSource(it.sourceId, prefs) }
                 .sortedByDescending { it.publishedMs }
+                .take(limit)
+        }
+        if (category == "watched") {
+            val recentOrder = prefs.watchedOrder.asReversed().withIndex()
+                .associate { it.value to it.index }
+            return pool.distinctBy { it.videoId }
+                .filter {
+                    it.videoId !in excludeIds &&
+                        it.videoId in prefs.watched &&
+                        isEligibleSource(it.sourceId, prefs)
+                }
+                .sortedWith(
+                    compareBy<Clip> { recentOrder[it.videoId] ?: Int.MAX_VALUE }
+                        .thenByDescending { it.publishedMs }
+                )
                 .take(limit)
         }
         val eligible = pool.distinctBy { it.videoId }.filter { clip ->
@@ -1132,11 +1149,17 @@ object Logic {
     /** Home hero button order. v1.11 inserted Mini in the row but
      *  left Next.right=Refresh / Refresh.left=Next, so D-pad
      *  skipped Mini entirely. This is the single source of truth. */
-    val homeButtons = listOf("home-play", "home-next",
-        "home-refresh", "home-extra")
+    val homeButtons = listOf("home-play", "home-next", "home-cc",
+        "home-speed", "home-refresh", "home-extra")
 
-    fun homeButtonNeighbor(id: String, delta: Int, hasExtra: Boolean): String {
-        val row = if (hasExtra) homeButtons else homeButtons.dropLast(1)
+    fun homeButtonNeighbor(id: String, delta: Int, hasExtra: Boolean,
+                           liveMode: Boolean = false): String {
+        val row = buildList {
+            add("home-play"); add("home-next")
+            if (!liveMode) { add("home-cc"); add("home-speed") }
+            add("home-refresh")
+            if (hasExtra) add("home-extra")
+        }
         val i = row.indexOf(id)
         if (i < 0) return row.first()
         return row[focusNeighbor(i, row.size, delta)]
