@@ -1364,15 +1364,11 @@ object Logic {
         if (category == "all") headlines
         else headlines.filter { category in classifyHeadline(it, prefs) }
 
-    /** v1.23 headline->video matching for the rail. Exact = same
-     *  story clip; related = same source/category clip (labeled);
-     *  null match = article-only (labeled, OK still plays related
-     *  via [matchHeadlineClip] fallback at click time). Watched
-     *  clips never match outside Watched History. */
+    /** v1.24: rail ONLY headlines with an exact matching playable
+     *  video. Article/related entries are removed entirely.
+     *  Watched clips never match outside Watched History. */
     data class HeadlineRailEntry(val headline: Headline,
-                                 val match: HeadlineMatch?) {
-        val articleOnly: Boolean get() = match == null || !match.exact
-    }
+                                 val match: HeadlineMatch)
 
     fun matchHeadlineForRail(h: Headline, clips: List<Clip>,
                              prefs: UserPrefs, category: String): HeadlineMatch? {
@@ -1380,35 +1376,35 @@ object Logic {
             else clips.filter { it.videoId !in prefs.watched }
         if (pool.isEmpty()) return null
         val m = matchHeadlineClip(h, pool)
-        if (m != null && m.exact) return m
-        // Related: same-category newest unwatched clip beats a random
-        // same-source clip; same-source newest is the last resort.
-        val cats = classifyHeadline(h, prefs)
-        val related = pool.filter { c ->
-            classify(c, prefs).any { it in cats && it != "all" } }
-            .maxByOrNull { it.publishedMs }
-        if (related != null) return HeadlineMatch(related, false)
-        return m
+        return if (m != null && m.exact) m else null
     }
 
-    /** Rail entries: category-filtered (never-blank fallback),
-     *  video-matched first, related next, article-only last;
-     *  headlines whose only clip is watched are dropped. */
+    private fun exactEntries(headlines: List<Headline>, clips: List<Clip>,
+                             prefs: UserPrefs, category: String) =
+        headlines.mapNotNull { h ->
+            matchHeadlineForRail(h, clips, prefs, category)
+                ?.let { HeadlineRailEntry(h, it) }
+        }
+
+    /** Exact-video rail; zero exact in a category falls back to
+     *  exact-video All headlines, labeled; zero everywhere = honest
+     *  empty notice. */
     fun headlineRailEntries(headlines: List<Headline>, clips: List<Clip>,
                             prefs: UserPrefs, category: String):
         Pair<List<HeadlineRailEntry>, HeadlineRail> {
-        val rail = headlineRail(headlines, prefs, category)
-        val entries = rail.items.map { h ->
-            HeadlineRailEntry(h, matchHeadlineForRail(h, clips, prefs, category))
-        }.filter { e ->
-            category == "watched" || e.match == null ||
-                e.match.clip.videoId !in prefs.watched
-        }.sortedBy { e -> when {
-            e.match?.exact == true -> 0
-            e.match != null -> 1
-            else -> 2
-        } }
-        return entries to rail
+        if (headlines.isEmpty()) return emptyList<HeadlineRailEntry>() to
+            HeadlineRail(emptyList(), 0, false,
+                "No headlines yet — Refresh to load.")
+        val matched = filterHeadlines(headlines, prefs, category)
+        val entries = exactEntries(matched, clips, prefs, category)
+        if (entries.isNotEmpty() || category == "all")
+            return entries to HeadlineRail(entries.map { it.headline },
+                entries.size, false,
+                if (entries.isEmpty())
+                    "No headlines with video yet — Refresh to load." else "")
+        val all = exactEntries(headlines, clips, prefs, "all")
+        return all to HeadlineRail(all.map { it.headline }, 0, true,
+            "No ${categoryLabel(category)} headlines with video — showing All")
     }
 
     /** Next unwatched index stepping [direction] from [current]

@@ -2049,9 +2049,7 @@ private fun HomeRail(s: HomeState, a: HomeArgs) {
                                         val hMatch = a.headlineMatches[Logic.headlineKey(h)]
                                         Text(
                                             (if (isPlayingHeadline) "▶ Playing  ·  "
-                                             else if (hMatch?.exact == true) "▶ Video  ·  "
-                                             else if (hMatch != null) "◐ Related video  ·  "
-                                             else "📰 Article  ·  ") + h.source,
+                                             else "▶ Video  ·  ") + h.source,
                                             color = C01.TextSecondary,
                                             fontSize = 11.sp, fontWeight = FontWeight.Medium,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -2694,11 +2692,27 @@ fun SettingsScreen(
     onRedoSetup: () -> Unit, onSetupStep: (Int) -> Unit,
     onResetLearning: () -> Unit, onClearWatched: () -> Unit, onSave: () -> Unit,
 ) {
+    var showYouTubeSignIn by remember { mutableStateOf(false) }
+    var ytSignedIn by remember { mutableStateOf(YouTubeSession.isSignedIn()) }
+    val signInOpen by rememberUpdatedState(showYouTubeSignIn)
     DisposableEffect(Unit) {
         KeyBus.handler = { code ->
-            if (code == KeyEvent.KEYCODE_BACK) { onBack(); true } else false
+            if (code == KeyEvent.KEYCODE_BACK) {
+                if (signInOpen) {
+                    showYouTubeSignIn = false
+                    ytSignedIn = YouTubeSession.isSignedIn()
+                } else onBack()
+                true
+            } else false
         }
         onDispose { KeyBus.handler = null }
+    }
+    if (showYouTubeSignIn) {
+        YouTubeSignInScreen {
+            showYouTubeSignIn = false
+            ytSignedIn = YouTubeSession.isSignedIn()
+        }
+        return
     }
     val tabFocus = remember { TopTabFocus() }
     val firstFocus = remember { FocusRequester() }
@@ -2802,13 +2816,43 @@ fun SettingsScreen(
                 }
             }
             item {
+                SectionHeading("YouTube account (optional)",
+                    Modifier.padding(top = 10.dp, bottom = 2.dp))
+            }
+            item {
+                Column {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        FanousButton(
+                            if (ytSignedIn) "YouTube: signed in ✓"
+                            else "Sign in to YouTube",
+                            focusName = "settings-youtube-signin",
+                            selected = ytSignedIn) {
+                            showYouTubeSignIn = true
+                        }
+                        if (ytSignedIn) FanousButton("Sign out",
+                            focusName = "settings-youtube-signout") {
+                            YouTubeSession.signOut {
+                                ytSignedIn = YouTubeSession.isSignedIn()
+                            }
+                        }
+                    }
+                    Text("Optional. Signing in clears YouTube's " +
+                        "\"confirm you're not a bot\" block. Google " +
+                        "handles the login; Sreeb never sees your " +
+                        "password and the session stays on this TV. " +
+                        "The app works signed out too.",
+                        color = Noir.Muted, fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+            item {
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.23 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.24 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
-                        "RSS. No account, nothing leaves this TV.",
+                        "RSS. Account optional; session stays on this TV.",
                     color = Noir.Muted, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 6.dp))
             }

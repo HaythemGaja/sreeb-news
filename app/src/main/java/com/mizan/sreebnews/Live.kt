@@ -26,6 +26,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -660,7 +665,7 @@ fun LiveScreen(
         Row(verticalAlignment = Alignment.CenterVertically) {
             SectionHeading("Live now")
             Spacer(Modifier.width(14.dp))
-            Text("OK previews · OK again full screen · MENU ★ · Back = Home",
+            Text("◀ categories · ▲▼ channels · ▶ preview/full screen · OK same · MENU ★ · Back = Home",
                 color = Noir.Muted, fontSize = 13.sp)
             if (controller.engineName != "none") {
                 Spacer(Modifier.width(10.dp))
@@ -727,6 +732,16 @@ fun LiveScreen(
                         }
                         LiveChannelRow(
                             modifier = Modifier
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type == KeyEventType.KeyDown &&
+                                        ev.key == Key.DirectionRight) {
+                                        if (isPreview && controller.isPlaying) {
+                                            controller.maximized = true
+                                            controller.showOverlay = true
+                                        } else controller.play(ch)
+                                        true
+                                    } else false
+                                }
                                 .focusRequester(req)
                                 .focusProperties {
                                     if (idx == 0) up = tabFocus.live

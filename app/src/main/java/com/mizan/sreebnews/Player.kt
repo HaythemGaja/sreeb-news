@@ -96,7 +96,6 @@ fun NewscastScreen(
     var stopMessage by remember { mutableStateOf("") }
     var positionSec by remember { mutableDoubleStateOf(startSeconds) }
     var skippedNote by remember { mutableStateOf("") }
-    var longPressFired by remember { mutableStateOf(false) }
     var diagTick by remember { mutableIntStateOf(0) }
 
     fun advance(finished: Boolean, markWatched: Boolean = true) {
@@ -185,22 +184,12 @@ fun NewscastScreen(
             val repeat = KeyBus.repeatCount
             when (code) {
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    when {
-                        stopped -> Unit // Back returns to the Home-stage retry control.
-                        repeat == 0 -> { longPressFired = false; seekBy(10.0) }
-                        repeat >= 6 && !longPressFired -> {
-                            longPressFired = true; advance(false) // long press = next clip
-                        }
-                    }
+                    // v1.24: hold repeats seek only, never next clip.
+                    if (!stopped) seekBy(10.0)
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    when {
-                        repeat == 0 -> { longPressFired = false; seekBy(-10.0) }
-                        repeat >= 6 && !longPressFired -> {
-                            longPressFired = true; previous()
-                        }
-                    }
+                    seekBy(-10.0)
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seekBy(10.0); true }
@@ -302,6 +291,7 @@ fun NewscastScreen(
                         isFocusable = true
                         isFocusableInTouchMode = true
                         settings.javaScriptEnabled = true
+                        YouTubeSession.prepareEmbed(this)
                         settings.domStorageEnabled = true
                         settings.mediaPlaybackRequiresUserGesture = false
                         settings.loadsImagesAutomatically = true
@@ -435,7 +425,7 @@ fun NewscastScreen(
                         color = Noir.GoldLight, fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(top = 8.dp))
-                    Text("Left/Right seek 10s · hold = prev/next clip · OK pause · " +
+                    Text("Left/Right seek 10s (hold repeats seek) · Channel +/- prev/next clip · OK pause · " +
                         "Back = Home player · Player ${if (variant == 0) "A" else "B"}" +
                         " · state ${guard.lastState} · err " +
                         "${guard.lastErrorCode} · events ${guard.stateChanges}",
@@ -601,6 +591,7 @@ fun HomePlayer(
                 isFocusableInTouchMode = false
                 descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                 settings.javaScriptEnabled = true
+                        YouTubeSession.prepareEmbed(this)
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW

@@ -1,6 +1,6 @@
 # Sreeb News privacy and network behavior
 
-Sreeb News does not require an account. In-app search, choices, favorites and watch history stay on the device. The app requests internet access and network state, not GPS or contacts. Android cloud backup is disabled and the Android 12+ extraction rules exclude app data from the configured transfer paths.
+Sreeb News does not require an account. Optional YouTube sign-in (Settings) opens Google's own sign-in page in an in-app WebView to clear YouTube's "confirm you're not a bot" block; the app never sees, stores, or logs your password, and the session cookies stay on the device in the system cookie store, shared only with YouTube's official embeds. Sign out in Settings clears them. The app works fully signed out. In-app search, choices, favorites and watch history stay on the device. The app requests internet access and network state, not GPS or contacts. Android cloud backup is disabled and the Android 12+ extraction rules exclude app data from the configured transfer paths.
 
 - **News:** The app requests publicly available publisher feeds and Google News feeds. The Google News requests can include the city/country and topics chosen for the newscast. Artwork comes from publisher and logo hosts.
 - **Video clips:** An official YouTube embed receives the selected video, ordinary connection information and the app's identity for embedding. YouTube controls availability, ads, captions and supported playback rates. A privacy-enhanced embed host is available; it does not make playback offline or anonymous.

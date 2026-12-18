@@ -776,7 +776,7 @@ class LogicTest {
             setOf("old", "mid", "new"), 0, 1))
     }
 
-    @Test fun headlineRailVideoFirstArticleLabeledWatchedDropped() {
+    @Test fun headlineRailExactVideoOnlyArticlesRemoved() {
         val prefs = UserPrefs().apply { languages = mutableSetOf("en") }
         val now = 1_700_000_000_000L
         val clips = listOf(
@@ -792,17 +792,39 @@ class LogicTest {
             Headline("Storm forecast brings snow to coast", "", "ABC", "a3", now),
         )
         val (entries, _) = Logic.headlineRailEntries(items, clips, prefs, "all")
-        // Exact-video headlines first, article-only last + labeled.
+        // v1.24: ONLY exact-video headlines; articles removed.
+        assertTrue(entries.all { it.match.exact })
+        assertTrue(entries.none { it.headline.link == "a1" })
         assertEquals("a2", entries.first().headline.link)
-        assertTrue(entries.first().match!!.exact)
-        assertEquals("a1", entries.last().headline.link)
-        assertTrue(entries.last().articleOnly)
         // Watched clip: its headline drops from the rail.
         prefs.watched = mutableSetOf("v1")
         val (after, _) = Logic.headlineRailEntries(items, clips, prefs, "all")
-        assertTrue(after.none { it.match?.clip?.videoId == "v1" })
-        assertTrue(after.none { it.headline.link == "a2" &&
-            it.match?.exact == true })
+        assertTrue(after.none { it.match.clip.videoId == "v1" })
+        assertTrue(after.none { it.headline.link == "a2" })
+    }
+
+    @Test fun headlineRailZeroExactCategoryFallsBackLabeled() {
+        val prefs = UserPrefs().apply { languages = mutableSetOf("en") }
+        val now = 1_700_000_000_000L
+        val clips = listOf(Clip("v2", "Storm forecast brings snow",
+            "abc", "ABC", now, ""))
+        val items = listOf(
+            Headline("Storm forecast brings snow to coast", "", "ABC", "a3", now),
+            Headline("Obscure council minutes published", "", "ReliefWeb", "a1", now))
+        val (entries, rail) = Logic.headlineRailEntries(
+            items, clips, prefs, "culture")
+        assertTrue(rail.fallback)
+        assertTrue(rail.notice.contains("Culture"))
+        assertTrue(entries.isNotEmpty() && entries.all { it.match.exact })
+    }
+
+    @Test fun seekHoldNeverAdvancesClip() {
+        // v1.24: hold Left/Right repeats seek; target clamps in-clip.
+        var pos = 50.0
+        repeat(10) { pos = Logic.seekTarget(pos, 120.0, 10.0) }
+        assertEquals(119.0, pos, 0.001)
+        repeat(20) { pos = Logic.seekTarget(pos, 120.0, -10.0) }
+        assertEquals(0.0, pos, 0.001)
     }
 
     @Test fun navigationBackLadderAndTabs() {
