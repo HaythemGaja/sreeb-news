@@ -951,6 +951,34 @@ class LogicTest {
             Logic.filterHeadlines(items, prefs, "weather").map { it.link })
     }
 
+    @Test fun headlineRailNeverBlank() {
+        val prefs = UserPrefs()
+        val items = listOf(
+            Headline("Netflix film wins award as actor sings song", "", "BBC", "c1", 0),
+            Headline("Storm forecast brings snow", "", "BBC", "w1", 0),
+            Headline("Senate election vote", "", "BBC", "p1", 0),
+        )
+        // Culture classifier now catches film/actor/song headlines.
+        val culture = Logic.headlineRail(items, prefs, "culture")
+        assertEquals(listOf("c1"), culture.items.map { it.link })
+        assertEquals(false, culture.fallback)
+        // Category with zero matches falls back to All, labeled.
+        val health = Logic.headlineRail(items, prefs, "health")
+        assertEquals(3, health.items.size)
+        assertEquals(0, health.matched)
+        assertEquals(true, health.fallback)
+        assertEquals("No Health headlines \u2014 showing All", health.notice)
+        // Empty pool: honest empty notice, no crash.
+        val empty = Logic.headlineRail(emptyList(), prefs, "culture")
+        assertEquals(0, empty.items.size)
+        assertEquals(true, empty.notice.isNotBlank())
+        // Counts audit covers every category.
+        val counts = Logic.headlineCategoryCounts(items, prefs)
+        assertEquals(Logic.categories.size, counts.size)
+        assertEquals(3, counts["all"])
+        assertEquals(1, counts["culture"])
+    }
+
     @Test fun headlinePositionMemoryRestoresByKeyThenIndex() {
         val items = (0..4).map { Headline("T$it", "", "BBC", "link$it", 0) }
         val stored = Logic.encodeHeadlinePos(Logic.headlineKey(items[3]), 3)

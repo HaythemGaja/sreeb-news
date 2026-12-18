@@ -169,12 +169,20 @@ fun SreebApp(appActive: Boolean = true) {
     var restoreHeadlineFocus by remember { mutableStateOf(false) }
     // Headlines filtered by selected category (off Main).
     var filteredHeadlines by remember { mutableStateOf<List<Headline>>(emptyList()) }
+    var headlineNotice by remember { mutableStateOf("") }
     LaunchedEffect(headlines, category, prefs.country) {
-        filteredHeadlines = withContext(Dispatchers.Default) {
-            Logic.filterHeadlines(headlines, prefs, category)
+        val rail = withContext(Dispatchers.Default) {
+            val r = Logic.headlineRail(headlines, prefs, category)
+            val counts = Logic.headlineCategoryCounts(headlines, prefs)
+            Log.i("SreebPlayer", "headline counts " +
+                counts.entries.joinToString(" ") { "${it.key}=${it.value}" })
+            r
         }
+        filteredHeadlines = rail.items
+        headlineNotice = rail.notice
         Log.i("SreebPlayer", "headlines filter category=$category " +
-            "shown=${filteredHeadlines.size} total=${headlines.size}")
+            "shown=${rail.items.size} matched=${rail.matched} " +
+            "fallback=${rail.fallback} total=${headlines.size}")
     }
     var lastRefillMs by remember { mutableLongStateOf(0L) }
     // One live engine for the app; leaving Live or backgrounding stops
@@ -629,6 +637,7 @@ fun SreebApp(appActive: Boolean = true) {
                     onCategory = { selectCategory(it) },
                     onNeedMore = { refillQueue() },
                     headlines = filteredHeadlines,
+                    headlineNotice = headlineNotice,
                     totalHeadlines = headlines.size,
                     playingVideoId = if (miniActive)
                         queue.getOrNull(heroIdx)?.videoId ?: "" else "",
@@ -886,6 +895,7 @@ fun HomeScreen(
     onHeroIdx: (Int) -> Unit,
     onCategory: (String) -> Unit, onNeedMore: () -> Boolean,
     headlines: List<Headline>,
+    headlineNotice: String = "",
     totalHeadlines: Int = headlines.size,
     playingVideoId: String = "",
     playingHeadlineKey: String = "",
@@ -1779,12 +1789,45 @@ fun HomeScreen(
                                         }
                                     }
                                 }
+                            } else if (visibleHeadlines.isEmpty()) {
+                                Box(
+                                    Modifier.weight(1f).fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(C01.Card)
+                                        .border(1.dp, C01.CardBorder, RoundedCornerShape(12.dp))
+                                        .padding(18.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        headlineNotice.ifBlank {
+                                            "No headlines yet — Refresh to load." },
+                                        color = C01.TextSecondary, fontSize = 13.sp,
+                                    )
+                                }
                             } else {
                                 LazyColumn(
                                     Modifier.weight(1f).fillMaxWidth(),
                                     state = headlineListState,
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
+                                    if (headlineNotice.isNotBlank()) {
+                                        item(key = "headline-notice") {
+                                            Box(
+                                                Modifier.fillMaxWidth()
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(C01.Card)
+                                                    .border(1.dp, C01.CardBorder, RoundedCornerShape(12.dp))
+                                                    .padding(14.dp),
+                                            ) {
+                                                Text(
+                                                    headlineNotice,
+                                                    color = C01.TextSecondary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        }
+                                    }
                                     itemsIndexed(
                                         visibleHeadlines,
                                         key = { idx, h -> "${Logic.headlineKey(h)}_$idx" },
@@ -2588,7 +2631,7 @@ fun SettingsScreen(
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.19 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.20 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. No account, nothing leaves this TV.",

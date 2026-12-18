@@ -940,21 +940,28 @@ object Logic {
             "تقني", "ذكاء اصطناعي", "هاتف", "روبوت", "تطبيق"),
         "weather" to listOf("weather", "storm", "snow", "rain", "tornado",
             "hurricane", "flood", "heat wave", "forecast", "winter storm",
-            "thunderstorm", "طقس", "عاصف", "ثلج", "مطر", "فيضان", "إعصار"),
+            "thunderstorm", "cold snap", "heat wave", "طقس", "عاصف", "ثلج", "مطر", "فيضان", "إعصار"),
         "business" to listOf("business", "market", "stock", "economy",
             "inflation", "jobs report", "unemployment", "oil price",
-            "trade", "bank", "wall street", "earnings", "tariff",
+            "trade", "bank", "wall street", "earnings", "tariff", "housing", "mortgage", "rent", "gas price", "cost of living",
             "اقتصاد", "بورص", "أسهم", "سوق", "نفط", "تجارة", "بنك"),
         "sports" to listOf("sport", "game", "team", "football", "soccer",
             "basketball", "baseball", "nfl", "nba", "olympic", "championship",
-            "coach", "player", "tournament", "رياض", "مباراة", "فريق",
+            "coach", "player", "tournament", "medal", "goal", "score", "رياض", "مباراة", "فريق",
             "كرة", "بطولة", "لاعب"),
         "health" to listOf("health", "doctor", "hospital", "vaccine",
-            "disease", "cancer", "virus", "flu", "medical", "patient",
+            "disease", "cancer", "virus", "flu", "medical", "patient", "mental health", "covid", "fda", "drug",
             "صحة", "طبيب", "مستشفى", "لقاح", "مرض", "سرطان"),
-        "culture" to listOf("culture", "film", "movie", "music", "art",
-            "festival", "book", "museum", "theater", "theatre", "celebrity",
-            "ثقاف", "فيلم", "موسيقى", "فن", "مهرجان", "متحف", "كتاب"),
+        "culture" to listOf("culture", "film", "movie", "music", "arts",
+            "artist", "artwork", "festival", "museum", "theater", "theatre",
+            "celebrity", "actor", "actress", "singer", "song", "album",
+            "concert", "award", "oscar", "grammy", "emmy", "netflix",
+            "disney", "hollywood", "broadway", "opera", "ballet",
+            "painting", "author", "novel", "poetry", "poet", "comedy",
+            "comedian", "fashion", "entertainment", "tv show", "series",
+            "documentary", "exhibition", "gallery", "dance", "dancer",
+            "ثقاف", "فيلم", "موسيقى", "فن", "مهرجان", "متحف", "كتاب",
+            "ممثل", "مغني", "أغنية", "مسلسل", "سينما", "مسرح", "رواية"),
     )
 
     // Specialized sources: their clips belong to that category even
@@ -1325,6 +1332,29 @@ object Logic {
                         category: String): List<Headline> =
         if (category == "all") headlines
         else headlines.filter { category in classifyHeadline(it, prefs) }
+
+    /** v1.20: right rail must never be blank. When a category matches
+     *  no headlines in the current pool, fall back to All headlines
+     *  and label it, instead of showing an empty rail. */
+    data class HeadlineRail(val items: List<Headline>, val matched: Int,
+                            val fallback: Boolean, val notice: String)
+
+    fun headlineRail(headlines: List<Headline>, prefs: UserPrefs,
+                     category: String): HeadlineRail {
+        if (headlines.isEmpty()) return HeadlineRail(
+            emptyList(), 0, false, "No headlines yet — Refresh to load.")
+        val matched = filterHeadlines(headlines, prefs, category)
+        if (matched.isNotEmpty() || category == "all")
+            return HeadlineRail(matched, matched.size, false, "")
+        return HeadlineRail(headlines, 0, true,
+            "No ${categoryLabel(category)} headlines — showing All")
+    }
+
+    /** Per-category headline counts over the current pool (audit/log). */
+    fun headlineCategoryCounts(headlines: List<Headline>,
+                               prefs: UserPrefs): Map<String, Int> =
+        categories.associate { (id, _) ->
+            id to filterHeadlines(headlines, prefs, id).size }
 
     enum class AudioOwner { NONE, CLIP, LIVE }
 
