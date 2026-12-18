@@ -95,7 +95,7 @@ object Net {
         withContext(Dispatchers.IO) {
             var c: HttpURLConnection? = null
             try {
-                c = openHttpsResponse(url, timeoutMs, "SreebNews/1.22 (Android TV)") ?: return@withContext null
+                c = openHttpsResponse(url, timeoutMs, "SreebNews/1.23 (Android TV)") ?: return@withContext null
                 c.inputStream.bufferedReader(Charsets.UTF_8).use { NetLimits.text(it, maxChars) }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { null }

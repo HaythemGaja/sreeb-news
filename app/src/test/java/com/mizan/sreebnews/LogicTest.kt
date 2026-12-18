@@ -746,7 +746,7 @@ class LogicTest {
         assertEquals(2, Logic.categoryCounts(pool, prefs)["watched"])
     }
 
-    @Test fun continuousQueueRecyclesOldestWatched() {
+    @Test fun watchedNeverReloadsOutsideWatchedHistory() {
         val prefs = UserPrefs().apply { languages = mutableSetOf("en") }
         val now = 1_700_000_000_000L
         val pool = listOf(
@@ -754,21 +754,55 @@ class LogicTest {
             catClip("mid", "abc", "Storm two", now - 2000),
             catClip("new", "abc", "Storm three", now - 1000),
         )
-        // All watched: queue never empties, oldest-watched first.
         prefs.watched = mutableSetOf("old", "mid", "new")
         prefs.watchedOrder = mutableListOf("mid", "old", "new")
-        val q = Logic.categoryQueue(pool, prefs, "weather", now)
-        assertEquals(listOf("mid", "old", "new"), q.map { it.videoId })
-        // Unwatched first, then recycle fills the rest.
+        // All watched: queue empty (all caught up), never recycle.
+        assertTrue(Logic.categoryQueue(pool, prefs, "weather", now).isEmpty())
+        assertTrue(Logic.categoryQueue(pool, prefs, "recent", now).isEmpty())
+        assertEquals(0, Logic.categoryCounts(pool, prefs)["all"])
+        assertEquals(3, Logic.categoryCounts(pool, prefs)["watched"])
+        // Only unwatched loads; refill excludes queued + watched.
         prefs.watched = mutableSetOf("old", "mid")
-        prefs.watchedOrder = mutableListOf("old", "mid")
-        val q2 = Logic.categoryQueue(pool, prefs, "weather", now)
-        assertEquals("new", q2.first().videoId)
-        assertEquals(3, q2.size)
-        // Refill excludes already-queued ids.
-        val more = Logic.categoryQueue(pool, prefs, "weather", now,
-            excludeIds = setOf("new", "old"))
-        assertEquals(listOf("mid"), more.map { it.videoId })
+        assertEquals(listOf("new"),
+            Logic.categoryQueue(pool, prefs, "weather", now).map { it.videoId })
+        assertTrue(Logic.categoryQueue(pool, prefs, "weather", now,
+            excludeIds = setOf("new")).isEmpty())
+        // Watched History still replays, most-recent first.
+        assertEquals(listOf("old", "mid"),
+            Logic.categoryQueue(pool, prefs, "watched", now).map { it.videoId })
+        // Advance skips watched, -1 when none left.
+        assertEquals(2, Logic.nextUnwatchedIndex(pool, prefs.watched, 0, 1))
+        assertEquals(-1, Logic.nextUnwatchedIndex(pool,
+            setOf("old", "mid", "new"), 0, 1))
+    }
+
+    @Test fun headlineRailVideoFirstArticleLabeledWatchedDropped() {
+        val prefs = UserPrefs().apply { languages = mutableSetOf("en") }
+        val now = 1_700_000_000_000L
+        val clips = listOf(
+            Clip("v1", "Uganda arrests former army chief Muntu",
+                "f24en", "FRANCE 24 English", now, ""),
+            Clip("v2", "Storm forecast brings snow", "abc", "ABC", now, ""),
+            Clip("v3", "Senate election vote count", "abc", "ABC", now, ""),
+        )
+        val items = listOf(
+            Headline("Obscure council minutes published", "", "ReliefWeb", "a1", now),
+            Headline("Uganda arrests ex-army chief Muntu, army says",
+                "", "France 24", "a2", now),
+            Headline("Storm forecast brings snow to coast", "", "ABC", "a3", now),
+        )
+        val (entries, _) = Logic.headlineRailEntries(items, clips, prefs, "all")
+        // Exact-video headlines first, article-only last + labeled.
+        assertEquals("a2", entries.first().headline.link)
+        assertTrue(entries.first().match!!.exact)
+        assertEquals("a1", entries.last().headline.link)
+        assertTrue(entries.last().articleOnly)
+        // Watched clip: its headline drops from the rail.
+        prefs.watched = mutableSetOf("v1")
+        val (after, _) = Logic.headlineRailEntries(items, clips, prefs, "all")
+        assertTrue(after.none { it.match?.clip?.videoId == "v1" })
+        assertTrue(after.none { it.headline.link == "a2" &&
+            it.match?.exact == true })
     }
 
     @Test fun navigationBackLadderAndTabs() {

@@ -553,7 +553,7 @@ private fun fetchThumbBytes(ctx: android.content.Context, url: String): ByteArra
     }
     var c: HttpURLConnection? = null
     return try {
-        c = openHttpsResponse(url, 6000, "SreebNews/1.22 (Android TV)") ?: return null
+        c = openHttpsResponse(url, 6000, "SreebNews/1.23 (Android TV)") ?: return null
         c.inputStream.use { NetLimits.bytes(it, limit) }
     } finally {
         try { c?.disconnect() } catch (_: Exception) { }

@@ -1070,6 +1070,7 @@ object Logic {
         Map<String, Int> {
         val counts = categories.associate { it.first to 0 }.toMutableMap()
         for (clip in pool.distinctBy { it.videoId }) {
+            if (clip.videoId in prefs.watched) continue
             if (!isEligibleSource(clip.sourceId, prefs)) continue
             for (cat in classify(clip, prefs))
                 counts[cat] = (counts[cat] ?: 0) + 1
@@ -1081,9 +1082,8 @@ object Logic {
     }
 
     /** Continuous queue for a category from the full clip pool:
-     *  same local-first scoring/interleave as buildQueue, unwatched
-     *  first; when unwatched run out, watched recycle oldest-watched
-     *  first instead of the newscast stopping. */
+     *  same local-first scoring/interleave as buildQueue. Watched
+     *  clips are excluded entirely (only Watched History replays). */
     fun categoryQueue(
         pool: List<Clip>, prefs: UserPrefs, category: String,
         nowMs: Long, limit: Int = Int.MAX_VALUE,
@@ -1091,7 +1091,7 @@ object Logic {
     ): List<Clip> {
         if (category == "recent") {
             return pool.distinctBy { it.videoId }
-                .filter { it.videoId !in excludeIds && isEligibleSource(it.sourceId, prefs) }
+                .filter { it.videoId !in excludeIds && it.videoId !in prefs.watched && isEligibleSource(it.sourceId, prefs) }
                 .sortedByDescending { it.publishedMs }
                 .take(limit)
         }
@@ -1115,22 +1115,11 @@ object Logic {
                 isEligibleSource(clip.sourceId, prefs) &&
                 inCategory(clip, prefs, category)
         }
+        // v1.23: watched videos never load again outside Watched
+        // History. No recycle: an exhausted category queue stays
+        // empty until fresh clips arrive (stage says all caught up).
         val unwatched = eligible.filter { it.videoId !in prefs.watched }
-        val bySource = unwatched.groupBy { it.sourceId }
-        val fresh = buildQueue(bySource, prefs, nowMs, limit)
-        if (fresh.size >= limit) return fresh
-        // Recycle: oldest-watched first (watchedOrder), then any other
-        // watched by oldest published. Never repeats a clip already
-        // in this queue.
-        val inFresh = fresh.map { it.videoId }.toSet()
-        val watchedEligible = eligible.filter {
-            it.videoId in prefs.watched && it.videoId !in inFresh }
-        val order = prefs.watchedOrder.withIndex()
-            .associate { it.value to it.index }
-        val recycled = watchedEligible.sortedWith(
-            compareBy<Clip> { order[it.videoId] ?: Int.MAX_VALUE }
-                .thenBy { it.publishedMs })
-        return fresh + recycled.take(limit - fresh.size)
+        return buildQueue(unwatched.groupBy { it.sourceId }, prefs, nowMs, limit)
     }
 
     // ---------- v1.6: Fanous highlight hero turn ----------
@@ -1374,6 +1363,65 @@ object Logic {
                         category: String): List<Headline> =
         if (category == "all") headlines
         else headlines.filter { category in classifyHeadline(it, prefs) }
+
+    /** v1.23 headline->video matching for the rail. Exact = same
+     *  story clip; related = same source/category clip (labeled);
+     *  null match = article-only (labeled, OK still plays related
+     *  via [matchHeadlineClip] fallback at click time). Watched
+     *  clips never match outside Watched History. */
+    data class HeadlineRailEntry(val headline: Headline,
+                                 val match: HeadlineMatch?) {
+        val articleOnly: Boolean get() = match == null || !match.exact
+    }
+
+    fun matchHeadlineForRail(h: Headline, clips: List<Clip>,
+                             prefs: UserPrefs, category: String): HeadlineMatch? {
+        val pool = if (category == "watched") clips
+            else clips.filter { it.videoId !in prefs.watched }
+        if (pool.isEmpty()) return null
+        val m = matchHeadlineClip(h, pool)
+        if (m != null && m.exact) return m
+        // Related: same-category newest unwatched clip beats a random
+        // same-source clip; same-source newest is the last resort.
+        val cats = classifyHeadline(h, prefs)
+        val related = pool.filter { c ->
+            classify(c, prefs).any { it in cats && it != "all" } }
+            .maxByOrNull { it.publishedMs }
+        if (related != null) return HeadlineMatch(related, false)
+        return m
+    }
+
+    /** Rail entries: category-filtered (never-blank fallback),
+     *  video-matched first, related next, article-only last;
+     *  headlines whose only clip is watched are dropped. */
+    fun headlineRailEntries(headlines: List<Headline>, clips: List<Clip>,
+                            prefs: UserPrefs, category: String):
+        Pair<List<HeadlineRailEntry>, HeadlineRail> {
+        val rail = headlineRail(headlines, prefs, category)
+        val entries = rail.items.map { h ->
+            HeadlineRailEntry(h, matchHeadlineForRail(h, clips, prefs, category))
+        }.filter { e ->
+            category == "watched" || e.match == null ||
+                e.match.clip.videoId !in prefs.watched
+        }.sortedBy { e -> when {
+            e.match?.exact == true -> 0
+            e.match != null -> 1
+            else -> 2
+        } }
+        return entries to rail
+    }
+
+    /** Next unwatched index stepping [direction] from [current]
+     *  (wrap); -1 when every queued clip is watched. */
+    fun nextUnwatchedIndex(queue: List<Clip>, watched: Set<String>,
+                           current: Int, direction: Int): Int {
+        if (queue.isEmpty()) return -1
+        for (step in 1..queue.size) {
+            val idx = (current + direction * step).mod(queue.size)
+            if (queue[idx].videoId !in watched) return idx
+        }
+        return -1
+    }
 
     /** v1.20: right rail must never be blank. When a category matches
      *  no headlines in the current pool, fall back to All headlines
