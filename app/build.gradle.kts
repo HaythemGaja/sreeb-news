@@ -11,8 +11,8 @@ android {
         applicationId = "com.mizan.sreebnews"
         minSdk = 26
         targetSdk = 34
-        versionCode = 19
-        versionName = "1.18"
+        versionCode = 20
+        versionName = "1.19"
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }

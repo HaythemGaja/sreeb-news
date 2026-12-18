@@ -82,6 +82,237 @@ object Noir {
     val EaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 }
 
+
+/**
+ * Concept 01 — Cinematic Immersive (Dark Slate Mode) components:
+ * borderless sidebar nav items, full-capsule top pills, minimal video-overlay
+ * transport icon buttons, and clean airy slate feed cards.
+ */
+object C01 {
+    val Canvas = Color(0xFF0C1016)
+    val Sidebar = Color(0xFF090D12)
+    val Divider = Color(0xFF1F2732)
+    val Card = Color(0xFF161C25)
+    val CardActive = Color(0xFF202936)
+    val CardBorder = Color(0xFF2C3644)
+    val PillFill = Color(0xFF161C24)
+    val PillActive = Color(0xFF293341)
+    val PillBorder = Color(0xFF333E4D)
+    val NavActive = Color(0xFF232C38)
+    val TextPrimary = Color(0xFFF3F6FA)
+    val TextSecondary = Color(0xFF9AA5B4)
+    val TextDim = Color(0xFF738091)
+    val FocusRing = Color(0xFFE6ECF5)
+}
+
+@Composable
+fun SidebarNavItem(
+    icon: String,
+    label: String,
+    selected: Boolean,
+    focusName: String = "",
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .clip(shape)
+            .background(
+                when {
+                    selected -> C01.NavActive
+                    focused -> Color.White.copy(alpha = 0.08f)
+                    else -> Color.Transparent
+                }
+            )
+            .border(
+                width = if (focused) 1.dp else 0.dp,
+                color = if (focused) C01.FocusRing.copy(alpha = 0.65f) else Color.Transparent,
+                shape = shape,
+            )
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
+            }
+            .focusable()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() }
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            icon,
+            color = if (selected || focused) C01.TextPrimary else C01.TextSecondary,
+            fontSize = 15.sp,
+            modifier = Modifier.width(24.dp),
+        )
+        Text(
+            label,
+            color = if (selected || focused) C01.TextPrimary else C01.TextSecondary,
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+fun CategoryPill(
+    label: String,
+    selected: Boolean,
+    focusName: String = "",
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier
+            .height(30.dp)
+            .clip(shape)
+            .background(
+                when {
+                    selected -> C01.PillActive
+                    focused -> Color.White.copy(alpha = 0.14f)
+                    else -> C01.PillFill
+                }
+            )
+            .border(
+                width = if (focused) 1.5.dp else 1.dp,
+                color = when {
+                    focused -> C01.FocusRing
+                    selected -> Color(0xFF56657A)
+                    else -> C01.PillBorder
+                },
+                shape = shape,
+            )
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
+            }
+            .focusable()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() }
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = if (selected || focused) C01.TextPrimary else C01.TextSecondary,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+fun OverlayIconButton(
+    label: String,
+    selected: Boolean = false,
+    borderedBadge: Boolean = false,
+    focusName: String = "",
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = if (borderedBadge) RoundedCornerShape(5.dp) else RoundedCornerShape(percent = 50)
+    Box(
+        modifier
+            .height(32.dp)
+            .widthIn(min = 32.dp)
+            .clip(shape)
+            .background(
+                when {
+                    focused -> Color.White.copy(alpha = 0.22f)
+                    selected && borderedBadge -> Color.White.copy(alpha = 0.90f)
+                    else -> Color.Transparent
+                }
+            )
+            .border(
+                width = if (focused) 1.5.dp else if (borderedBadge) 1.dp else 0.dp,
+                color = when {
+                    focused -> C01.FocusRing
+                    borderedBadge -> if (selected) Color.White else Color.White.copy(alpha = 0.72f)
+                    else -> Color.Transparent
+                },
+                shape = shape,
+            )
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
+            }
+            .focusable()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() }
+            .padding(horizontal = if (borderedBadge) 7.dp else 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = when {
+                selected && borderedBadge && !focused -> C01.Canvas
+                focused -> Color.White
+                else -> Color.White.copy(alpha = 0.92f)
+            },
+            fontSize = if (borderedBadge) 11.sp else 16.sp,
+            fontWeight = if (borderedBadge) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+fun FeedCard(
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+    focusName: String = "",
+    onFocus: (Boolean) -> Unit = {},
+    onClick: () -> Unit,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier
+            .clip(shape)
+            .background(if (active || focused) C01.CardActive else C01.Card)
+            .border(
+                width = if (focused || active) 1.5.dp else 1.dp,
+                color = when {
+                    focused -> C01.FocusRing
+                    active -> Color(0xFF6B7F99)
+                    else -> C01.CardBorder
+                },
+                shape = shape,
+            )
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocus(it.isFocused)
+                if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
+            }
+            .focusable()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() },
+        content = content,
+    )
+}
+
 /** Gold rule before a heading, Fanous style. */
 @Composable
 fun SectionHeading(text: String, modifier: Modifier = Modifier) {

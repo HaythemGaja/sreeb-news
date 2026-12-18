@@ -1028,6 +1028,8 @@ fun HomeScreen(
             if (matchIdx >= 0) {
                 lastFocusedHead = matchIdx
                 try { headlineListState.scrollToItem(matchIdx) } catch (_: Exception) { }
+                delay(60)
+                try { headRequesters[matchIdx]?.requestFocus() } catch (_: Exception) { }
             }
         }
     }
@@ -1078,138 +1080,112 @@ fun HomeScreen(
         if (heroIdx >= queue.size && queue.isNotEmpty()) onHeroIdx(0)
     }
 
-    Box(Modifier.fillMaxSize().background(Noir.Ink)) {
+    Box(Modifier.fillMaxSize().background(C01.Canvas)) {
         Row(Modifier.fillMaxSize()) {
             // ---------------- Left Slender Nav Rail (Concept 01) ----------------
             Column(
-                Modifier.width(164.dp).fillMaxHeight()
-                    .background(Color(0xFF0A0E13))
-                    .border(width = 1.dp, color = Noir.Line)
-                    .padding(horizontal = 12.dp, vertical = 16.dp),
+                Modifier.width(168.dp).fillMaxHeight()
+                    .background(C01.Sidebar)
+                    .padding(horizontal = 12.dp, vertical = 18.dp),
             ) {
-                // Top avatar badge
                 Box(
-                    Modifier.size(34.dp)
-                        .clip(RoundedCornerShape(17.dp))
-                        .background(Noir.Panel)
-                        .border(1.dp, Noir.LineLight, RoundedCornerShape(17.dp)),
+                    Modifier.padding(start = 6.dp).size(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF252D38)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         prefs.city.firstOrNull()?.uppercase() ?: "S",
-                        color = Noir.Ivory, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        color = C01.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                     )
                 }
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(28.dp))
 
-                FanousButton(
-                    "⌂  Home",
-                    selected = (!liveMode && category == "all"),
-                    compact = true,
+                SidebarNavItem(
+                    icon = "⌂", label = "Home",
+                    selected = (!searchMode && !liveMode && category == "all"),
                     focusName = "nav-home",
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
                         .focusRequester(homeNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "nav-home" }
-                        .focusProperties {
-                            right = stageFocus
-                            down = liveNavFocus
-                        },
+                        .focusProperties { right = stageFocus; down = liveNavFocus },
                 ) {
                     searchMode = false
                     if (liveMode) onToggleLive(false)
                     onCategory("all")
                 }
-                Spacer(Modifier.height(6.dp))
-                FanousButton(
-                    "📺  Live TV",
-                    selected = liveMode,
-                    compact = true,
+                Spacer(Modifier.height(4.dp))
+                SidebarNavItem(
+                    icon = "▣", label = "Live TV",
+                    selected = (!searchMode && liveMode),
                     focusName = "tab-live",
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
                         .focusRequester(liveNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "tab-live" }
-                        .focusProperties {
-                            up = homeNavFocus
-                            right = stageFocus
-                            down = recentNavFocus
-                        },
-                ) { searchMode = false; onToggleLive(true) }
-                Spacer(Modifier.height(6.dp))
-                FanousButton(
-                    "▶  Recent",
-                    selected = (!liveMode && category == "recent"),
-                    compact = true,
+                        .focusProperties { up = homeNavFocus; right = stageFocus; down = recentNavFocus },
+                ) {
+                    searchMode = false
+                    onToggleLive(true)
+                }
+                Spacer(Modifier.height(4.dp))
+                SidebarNavItem(
+                    icon = "▷", label = "Recent",
+                    selected = (!searchMode && !liveMode && category == "recent"),
                     focusName = "nav-recent",
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
                         .focusRequester(recentNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "nav-recent" }
-                        .focusProperties {
-                            up = liveNavFocus
-                            right = stageFocus
-                            down = watchedNavFocus
-                        },
+                        .focusProperties { up = liveNavFocus; right = stageFocus; down = watchedNavFocus },
                 ) {
                     searchMode = false
                     if (liveMode) onToggleLive(false)
                     onCategory("recent")
                 }
-                Spacer(Modifier.height(6.dp))
-                FanousButton(
-                    "☰  Watched",
+                Spacer(Modifier.height(4.dp))
+                SidebarNavItem(
+                    icon = "☰", label = "Watched",
                     selected = (!searchMode && !liveMode && category == "watched"),
-                    compact = true,
                     focusName = "nav-watched",
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
                         .focusRequester(watchedNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "nav-watched" }
-                        .focusProperties {
-                            up = recentNavFocus
-                            right = stageFocus
-                            down = searchNavFocus
-                        },
+                        .focusProperties { up = recentNavFocus; right = stageFocus; down = searchNavFocus },
                 ) {
                     searchMode = false
                     if (liveMode) onToggleLive(false)
                     onCategory("watched")
                 }
-                Spacer(Modifier.height(6.dp))
-                FanousButton(
-                    "🔍  Search",
+                Spacer(Modifier.height(4.dp))
+                SidebarNavItem(
+                    icon = "⌕", label = "Search",
                     selected = searchMode,
-                    compact = true,
                     focusName = "nav-search",
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
                         .focusRequester(searchNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "nav-search" }
-                        .focusProperties {
-                            up = watchedNavFocus
-                            right = stageFocus
-                            down = settingsNavFocus
-                        },
+                        .focusProperties { up = watchedNavFocus; right = stageFocus; down = settingsNavFocus },
                 ) { searchMode = !searchMode }
 
                 Spacer(Modifier.weight(1f))
-                FanousButton(
-                    "⚙  Settings",
-                    compact = true,
+                SidebarNavItem(
+                    icon = "⚙", label = "Settings",
+                    selected = false,
                     focusName = "tab-settings",
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
                         .focusRequester(settingsNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "tab-settings" }
-                        .focusProperties {
-                            up = searchNavFocus
-                            right = playFocus
-                            down = settingsNavFocus
-                        },
+                        .focusProperties { up = searchNavFocus; right = playFocus; down = settingsNavFocus },
                 ) { onTab(Screen.SETTINGS) }
             }
+            // Subtle vertical hairline divider (no 4-sided box around sidebar)
+            Box(Modifier.width(1.dp).fillMaxHeight().background(C01.Divider))
 
-            // ---------------- Main Right Area: Top Pill Bar + Center Player + Right Feed ----------------
+            // ---------------- Main Area: Top Pill Bar + Immersive Stage + Right Rail ----------------
             Column(
                 Modifier.weight(1f).fillMaxHeight()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
             ) {
-                // Top bar: rounded category pills on left, location/weather/brand on right
+                // Top bar: capsule pills on left, city/weather/brand on right
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1219,23 +1195,33 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        itemsIndexed(visibleCats, key = { _, it -> it.first }) { catIdx, (id, label) ->
+                        item(key = "pill-live-top") {
+                            CategoryPill(
+                                label = "Live TV",
+                                selected = (!searchMode && liveMode),
+                                focusName = "category-live-pill",
+                                modifier = Modifier.focusProperties { left = homeNavFocus; down = stageFocus },
+                            ) {
+                                searchMode = false
+                                onToggleLive(true)
+                            }
+                        }
+                        itemsIndexed(visibleCats, key = { _, it -> it.first }) { _, (id, label) ->
                             val catReq = catRequesters.getOrPut(id) { FocusRequester() }
                             DisposableEffect(id) {
                                 attachedCats[id] = true
                                 onDispose { attachedCats.remove(id) }
                             }
-                            val isActive = !liveMode && id == category
+                            val isActive = !searchMode && !liveMode && id == category
                             val chipLabel = when (id) {
                                 "all" -> "All"
                                 "recent" -> "Recent"
                                 "watched" -> "Watched History"
                                 else -> label
                             }
-                            FanousButton(
-                                chipLabel,
+                            CategoryPill(
+                                label = chipLabel,
                                 selected = isActive,
-                                compact = true,
                                 focusName = "category-$id",
                                 modifier = Modifier
                                     .focusRequester(catReq)
@@ -1245,10 +1231,7 @@ fun HomeScreen(
                                             currentFocus = "category-$id"
                                         }
                                     }
-                                    .focusProperties {
-                                        if (catIdx == 0) left = homeNavFocus
-                                        down = stageFocus
-                                    },
+                                    .focusProperties { down = stageFocus },
                             ) {
                                 searchMode = false
                                 if (liveMode) onToggleLive(false)
@@ -1256,291 +1239,360 @@ fun HomeScreen(
                             }
                         }
                     }
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(14.dp))
                     Text(
                         prefs.city.ifBlank { "" },
-                        color = Noir.IvorySoft, fontSize = 13.sp, maxLines = 1,
+                        color = C01.TextSecondary, fontSize = 13.sp, maxLines = 1,
                     )
                     if (weather != null) {
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            "${(weather.tempC * 9 / 5 + 32).toInt()}°F",
-                            color = Noir.Ivory, fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold, maxLines = 1,
+                            "☁ ${weather.tempC * 9 / 5 + 32}°F",
+                            color = C01.TextPrimary, fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium, maxLines = 1,
                         )
                     }
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(14.dp))
                     Text(
                         "Sreeb",
-                        color = Noir.Ivory, fontFamily = Noir.Serif,
-                        fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                        color = C01.TextPrimary,
+                        fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.3).sp,
                     )
                 }
 
                 if (loading) LinearProgressIndicator(
                     Modifier.fillMaxWidth().padding(top = 6.dp).height(2.dp),
-                    color = Noir.Gold, trackColor = Noir.Line,
+                    color = Color.White, trackColor = C01.Divider,
                 )
                 if (statusMsg.isNotEmpty()) Text(
-                    statusMsg, color = Noir.GoldLight, fontSize = 12.sp,
+                    statusMsg, color = C01.TextSecondary, fontSize = 12.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 4.dp),
                 )
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(14.dp))
 
-                // Split body: Large cinematic video stage (center) + Vertical headline/channel cards (right)
+                // Split body: Full-height immersive video stage + airy right card rail
                 Row(
                     Modifier.weight(1f).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    // -------- Center Cinematic Player Column --------
-                    Column(Modifier.weight(1f).fillMaxHeight()) {
-                        var stageFocused by remember { mutableStateOf(false) }
-                        Box(
-                            Modifier.weight(1f).fillMaxWidth()
-                                .focusRequester(stageFocus)
-                                .border(
-                                    if (stageFocused) 2.dp else 1.dp,
-                                    if (stageFocused) Noir.GoldLight else Noir.Line,
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .background(Color.Black)
-                                .onFocusChanged {
-                                    stageFocused = it.isFocused
-                                    if (it.isFocused) currentFocus = "home-stage"
-                                }
-                                .focusable()
-                                .focusProperties {
-                                    up = resolveCatFocus()
-                                    down = playFocus
-                                    left = homeNavFocus
-                                    right = resolveHeadFocus()
-                                }
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                ) {
-                                    if (liveMode) {
-                                        if (liveController?.preview != null) liveController.maximized = true
-                                    } else if (hero != null) onPlayNewscast(safeIdx)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (liveMode && liveController != null) {
-                                if (liveController.preview != null && !liveController.maximized) {
-                                    LiveSurface(liveController)
-                                } else {
-                                    InitialArt("Live TV", Modifier.fillMaxSize())
-                                }
-                            } else if (hero != null) {
-                                HomePlayer(
-                                    hero, prefs, Modifier.fillMaxSize(),
-                                    appActive = appActive, queueSize = queue.size,
-                                    muted = false, playbackRate = playbackSpeed,
-                                    ccEnabled = ccEnabled,
-                                    seekRequest = if (seekSeq > 0) (seekSeq to seekTarget) else null,
-                                    onPosition = { pSec, dSec ->
-                                        if (!isScrubbing && pSec >= 0.0) posSec = pSec
-                                        if (dSec > 0.0) durSec = dSec
-                                    },
-                                    onWatched = onClipWatched,
-                                ) { heroAdvance() }
+                    // -------- Center Immersive Video Stage (Overlay Scrim) --------
+                    var stageFocused by remember { mutableStateOf(false) }
+                    val stageShape = RoundedCornerShape(14.dp)
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .clip(stageShape)
+                            .background(Color.Black)
+                            .border(
+                                width = if (stageFocused) 1.5.dp else 1.dp,
+                                color = if (stageFocused) C01.FocusRing else C01.Divider,
+                                shape = stageShape,
+                            )
+                            .focusRequester(stageFocus)
+                            .onFocusChanged {
+                                stageFocused = it.isFocused
+                                if (it.isFocused) currentFocus = "home-stage"
+                            }
+                            .focusable()
+                            .focusProperties {
+                                up = resolveCatFocus()
+                                down = playFocus
+                                left = homeNavFocus
+                                right = resolveHeadFocus()
+                            }
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {
+                                if (liveMode) {
+                                    if (liveController?.preview != null) liveController.maximized = true
+                                } else if (hero != null) onPlayNewscast(safeIdx)
+                            },
+                    ) {
+                        // Video fills the entire stage edge-to-edge
+                        if (liveMode && liveController != null) {
+                            if (liveController.preview != null && !liveController.maximized) {
+                                LiveSurface(liveController)
                             } else {
-                                InitialArt("Sreeb", Modifier.fillMaxSize())
+                                InitialArt("Live TV", Modifier.fillMaxSize())
                             }
-
-                            if (!liveMode && hero != null && hero.videoId in prefs.watched) {
-                                Text(
-                                    "✓ WATCHED",
-                                    color = Noir.GoldLight, fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
-                                    modifier = Modifier.align(Alignment.TopStart)
-                                        .padding(10.dp)
-                                        .background(Color(0xCC0D1117), RoundedCornerShape(4.dp))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                                )
-                            }
+                        } else if (hero != null) {
+                            HomePlayer(
+                                hero, prefs, Modifier.fillMaxSize(),
+                                appActive = appActive, queueSize = queue.size,
+                                muted = false, playbackRate = playbackSpeed,
+                                ccEnabled = ccEnabled,
+                                seekRequest = if (seekSeq > 0) (seekSeq to seekTarget) else null,
+                                onPosition = { pSec, dSec ->
+                                    if (!isScrubbing && pSec >= 0.0) posSec = pSec
+                                    if (dSec > 0.0) durSec = dSec
+                                },
+                                onWatched = onClipWatched,
+                            ) { heroAdvance() }
+                        } else {
+                            InitialArt("Sreeb", Modifier.fillMaxSize())
                         }
 
-                        // Cinematic title + meta + transport strip beneath the player
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            if (liveMode) liveController?.preview?.name ?: "Select a live channel"
-                            else hero?.title ?: if (loading) "Fetching your clips…" else "No clips yet — press Refresh",
-                            color = Noir.Ivory, fontSize = 20.sp, lineHeight = 24.sp,
-                            fontWeight = FontWeight.Bold, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            if (liveMode) {
-                                val ch = liveController?.preview
-                                if (ch != null) "● LIVE  ·  ${ch.country}" +
-                                    (if (liveController.muted) "  ·  Muted" else "")
-                                else "${liveChannels.size} channels available"
-                            } else if (hero != null) {
-                                val age = Logic.relativeAge(hero.publishedMs, System.currentTimeMillis())
-                                hero.sourceName +
-                                    (if (age.isNotEmpty()) "  ·  $age" else "") +
-                                    (if (hero.videoId in prefs.watched) "  ·  ✓ Watched" else "") +
-                                    "  ·  ${safeIdx + 1} / ${queue.size}"
-                            } else diag,
-                            color = Noir.Muted, fontSize = 13.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                        if (!liveMode && hero != null) {
+                        // Subtle top-left status pill only when live or watched
+                        if (liveMode && liveController?.preview != null) {
+                            Text(
+                                "● LIVE",
+                                color = Color.White, fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp,
+                                modifier = Modifier.align(Alignment.TopStart)
+                                    .padding(14.dp)
+                                    .background(Color(0xCCE03E36), RoundedCornerShape(50))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        } else if (!liveMode && hero != null && hero.videoId in prefs.watched) {
+                            Text(
+                                "✓ Watched",
+                                color = Color.White, fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.align(Alignment.TopStart)
+                                    .padding(14.dp)
+                                    .background(Color(0xAA0C1016), RoundedCornerShape(50))
+                                    .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(50))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+
+                        // Bottom cinematic gradient scrim with overlaid title, metadata, seek bar & controls
+                        Column(
+                            Modifier.align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .background(
+                                    Brush.verticalGradient(
+                                        colorStops = arrayOf(
+                                            0f to Color.Transparent,
+                                            0.35f to Color(0xA6080B10),
+                                            0.75f to Color(0xE0080B10),
+                                            1f to Color(0xF5080B10),
+                                        ),
+                                    ),
+                                )
+                                .padding(start = 22.dp, end = 22.dp, top = 46.dp, bottom = 14.dp),
+                        ) {
+                            Text(
+                                if (liveMode) liveController?.preview?.name ?: "Select a live channel"
+                                else hero?.title ?: if (loading) "Fetching your clips…" else "No clips yet — press Refresh",
+                                color = Color.White, fontSize = 22.sp, lineHeight = 27.sp,
+                                fontWeight = FontWeight.Bold, maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                if (liveMode) {
+                                    val ch = liveController?.preview
+                                    if (ch != null) "Live  ·  ${ch.country.uppercase()}" +
+                                        (if (liveController.muted) "  ·  Muted" else "")
+                                    else "${liveChannels.size} channels available"
+                                } else if (hero != null) {
+                                    val age = Logic.relativeAge(hero.publishedMs, System.currentTimeMillis())
+                                    hero.sourceName +
+                                        (if (age.isNotEmpty()) "  ·  $age" else "") +
+                                        "  ·  ${safeIdx + 1} / ${queue.size}"
+                                } else diag,
+                                color = Color(0xFFD0D7E2), fontSize = 12.5.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+
+                            if (!liveMode && hero != null) {
+                                Spacer(Modifier.height(10.dp))
+                                val maxDur = durSec.toFloat().coerceAtLeast(1f)
+                                val frac = ((if (isScrubbing) scrubValue else posSec.toFloat()) / maxDur).coerceIn(0f, 1f)
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        Logic.formatClock(if (isScrubbing) scrubValue.toDouble() else posSec),
+                                        color = Color(0xFFE0E6EE), fontSize = 11.sp,
+                                        modifier = Modifier.width(38.dp),
+                                    )
+                                    Box(
+                                        Modifier.weight(1f).height(20.dp),
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        // Slim custom white scrubber matching Concept 01
+                                        Slider(
+                                            value = (if (isScrubbing) scrubValue else posSec.toFloat()).coerceIn(0f, maxDur),
+                                            onValueChange = { v ->
+                                                isScrubbing = true
+                                                scrubValue = v
+                                            },
+                                            onValueChangeFinished = {
+                                                val target = scrubValue.toDouble().coerceAtLeast(0.0)
+                                                posSec = target
+                                                isScrubbing = false
+                                                seekTarget = target
+                                                seekSeq++
+                                            },
+                                            valueRange = 0f..maxDur,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color.Transparent,
+                                                activeTrackColor = Color.Transparent,
+                                                inactiveTrackColor = Color.Transparent,
+                                            ),
+                                            modifier = Modifier.fillMaxWidth().height(20.dp),
+                                        )
+                                        Box(
+                                            Modifier.fillMaxWidth().height(3.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(Color.White.copy(alpha = 0.28f)),
+                                        ) {
+                                            Box(
+                                                Modifier.fillMaxWidth(frac).fillMaxHeight()
+                                                    .background(Color.White),
+                                            )
+                                        }
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                            if (frac > 0.001f) Spacer(Modifier.weight(frac))
+                                            Box(
+                                                Modifier.size(10.dp)
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(Color.White),
+                                            )
+                                            if (frac < 0.999f) Spacer(Modifier.weight(1f - frac))
+                                        }
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        if (durSec > 0.0) Logic.formatClock(durSec) else "--:--",
+                                        color = Color(0xFFE0E6EE), fontSize = 11.sp,
+                                    )
+                                }
+                            }
+
                             Spacer(Modifier.height(6.dp))
-                            val maxDur = durSec.toFloat().coerceAtLeast(1f)
-                            val sliderVal = (if (isScrubbing) scrubValue else posSec.toFloat()).coerceIn(0f, maxDur)
                             Row(
                                 Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    Logic.formatClock(if (isScrubbing) scrubValue.toDouble() else posSec),
-                                    color = Noir.Muted, fontSize = 11.sp,
-                                    modifier = Modifier.width(42.dp),
-                                )
-                                Slider(
-                                    value = sliderVal,
-                                    onValueChange = { v ->
-                                        isScrubbing = true
-                                        scrubValue = v
-                                    },
-                                    onValueChangeFinished = {
-                                        val target = scrubValue.toDouble().coerceAtLeast(0.0)
-                                        posSec = target
-                                        isScrubbing = false
-                                        seekTarget = target
-                                        seekSeq++
-                                    },
-                                    valueRange = 0f..maxDur,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = Noir.Ivory,
-                                        activeTrackColor = Noir.Gold,
-                                        inactiveTrackColor = Noir.LineLight,
-                                    ),
-                                    modifier = Modifier.weight(1f).height(20.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    if (durSec > 0.0) Logic.formatClock(durSec) else "--:--",
-                                    color = Noir.Muted, fontSize = 11.sp,
-                                    modifier = Modifier.width(42.dp),
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                FanousButton("⏮", compact = true, focusName = "home-prev",
-                                    modifier = Modifier.focusRequester(prevFocus)
-                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-prev" }
-                                        .focusProperties { up = stageFocus; left = homeNavFocus; right = playFocus }) {
-                                    if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
-                                        val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
-                                        val prevIdx = (curIdx - 1).mod(liveChannels.size)
-                                        liveController.play(liveChannels[prevIdx])
-                                    } else heroPrev()
-                                }
-                                FanousButton(
-                                    "▶",
-                                    primary = true,
-                                    compact = true,
-                                    focusName = "home-play",
-                                    modifier = Modifier
-                                        .focusRequester(playFocus)
-                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-play" }
-                                        .focusProperties {
-                                            up = stageFocus
-                                            down = playFocus
-                                            left = prevFocus
-                                            right = nextFocus
-                                        },
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    if (liveMode && liveController?.preview != null)
-                                        liveController.maximized = true
-                                    else onPlayNewscast(safeIdx)
-                                }
-                                FanousButton(
-                                    "⏭",
-                                    compact = true,
-                                    focusName = "home-next",
-                                    modifier = Modifier
-                                        .focusRequester(nextFocus)
-                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-next" }
-                                        .focusProperties {
-                                            up = stageFocus
-                                            left = playFocus
-                                            right = if (liveMode) refreshFocus else ccFocus
-                                        },
-                                ) {
-                                    if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
-                                        val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
-                                        val nextIdx = (curIdx + 1).mod(liveChannels.size)
-                                        liveController.play(liveChannels[nextIdx])
-                                    } else heroAdvance()
-                                }
-                            }
-                            Spacer(Modifier.weight(1f))
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (!liveMode) {
-                                    FanousButton(
-                                        "CC",
-                                        selected = ccEnabled,
-                                        compact = true,
-                                        focusName = "home-cc",
-                                        modifier = Modifier.focusRequester(ccFocus)
-                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-cc" }
-                                            .focusProperties { up = stageFocus; left = nextFocus; right = speedFocus },
+                                    OverlayIconButton(
+                                        "⏮", focusName = "home-prev",
+                                        modifier = Modifier
+                                            .focusRequester(prevFocus)
+                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-prev" }
+                                            .focusProperties {
+                                                up = stageFocus; down = prevFocus
+                                                left = homeNavFocus; right = playFocus
+                                            },
                                     ) {
-                                        ccEnabled = !ccEnabled
-                                        prefs.ccEnabled = ccEnabled
-                                        onSavePrefs()
+                                        if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
+                                            val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
+                                            val prevIdx = (curIdx - 1).mod(liveChannels.size)
+                                            liveController.play(liveChannels[prevIdx])
+                                        } else heroPrev()
                                     }
-                                    FanousButton(
-                                        speedLabel(playbackSpeed),
-                                        compact = true,
-                                        focusName = "home-speed",
-                                        modifier = Modifier.focusRequester(speedFocus)
-                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-speed" }
-                                            .focusProperties { up = stageFocus; left = ccFocus; right = refreshFocus },
+                                    OverlayIconButton(
+                                        "▶",
+                                        focusName = "home-play",
+                                        modifier = Modifier
+                                            .focusRequester(playFocus)
+                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-play" }
+                                            .focusProperties {
+                                                up = stageFocus
+                                                down = playFocus
+                                                left = prevFocus
+                                                right = nextFocus
+                                            },
                                     ) {
-                                        val nIdx = (speedOptions.indexOf(playbackSpeed) + 1) % speedOptions.size
-                                        playbackSpeed = speedOptions[nIdx]
-                                        prefs.playbackSpeed = playbackSpeed
-                                        onSavePrefs()
+                                        if (liveMode && liveController?.preview != null)
+                                            liveController.maximized = true
+                                        else onPlayNewscast(safeIdx)
+                                    }
+                                    OverlayIconButton(
+                                        "⏭",
+                                        focusName = "home-next",
+                                        modifier = Modifier
+                                            .focusRequester(nextFocus)
+                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-next" }
+                                            .focusProperties {
+                                                up = stageFocus
+                                                left = playFocus
+                                                right = if (liveMode) refreshFocus else ccFocus
+                                            },
+                                    ) {
+                                        if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
+                                            val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
+                                            val nextIdx = (curIdx + 1).mod(liveChannels.size)
+                                            liveController.play(liveChannels[nextIdx])
+                                        } else heroAdvance()
                                     }
                                 }
-                                FanousButton(
-                                    "⟳",
-                                    compact = true,
-                                    focusName = "home-refresh",
-                                    modifier = Modifier.focusRequester(refreshFocus)
-                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-refresh" }
-                                        .focusProperties {
-                                            up = stageFocus
-                                            left = if (liveMode) nextFocus else speedFocus
-                                            right = fullscreenFocus
-                                        },
-                                ) { onRefresh() }
-                                FanousButton("⛶", compact = true, focusName = "home-fullscreen",
-                                    modifier = Modifier.focusRequester(fullscreenFocus)
-                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-fullscreen" }
-                                        .focusProperties { up = stageFocus; left = refreshFocus; right = resolveHeadFocus() }) {
-                                    if (liveMode && liveController?.preview != null)
-                                        liveController.maximized = true
-                                    else if (hero != null) onPlayNewscast(safeIdx)
+                                Spacer(Modifier.weight(1f))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (!liveMode) {
+                                        OverlayIconButton(
+                                            "CC",
+                                            selected = ccEnabled,
+                                            borderedBadge = true,
+                                            focusName = "home-cc",
+                                            modifier = Modifier
+                                                .focusRequester(ccFocus)
+                                                .onFocusChanged { if (it.isFocused) currentFocus = "home-cc" }
+                                                .focusProperties {
+                                                    up = stageFocus; down = ccFocus
+                                                    left = nextFocus; right = speedFocus
+                                                },
+                                        ) {
+                                            ccEnabled = !ccEnabled
+                                            prefs.ccEnabled = ccEnabled
+                                            onSavePrefs()
+                                        }
+                                        OverlayIconButton(
+                                            speedLabel(playbackSpeed),
+                                            focusName = "home-speed",
+                                            modifier = Modifier
+                                                .focusRequester(speedFocus)
+                                                .onFocusChanged { if (it.isFocused) currentFocus = "home-speed" }
+                                                .focusProperties {
+                                                    up = stageFocus; down = speedFocus
+                                                    left = ccFocus; right = refreshFocus
+                                                },
+                                        ) {
+                                            val nIdx = (speedOptions.indexOf(playbackSpeed) + 1) % speedOptions.size
+                                            playbackSpeed = speedOptions[nIdx]
+                                            prefs.playbackSpeed = playbackSpeed
+                                            onSavePrefs()
+                                        }
+                                    }
+                                    OverlayIconButton(
+                                        "⟳",
+                                        focusName = "home-refresh",
+                                        modifier = Modifier
+                                            .focusRequester(refreshFocus)
+                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-refresh" }
+                                            .focusProperties {
+                                                up = stageFocus; down = refreshFocus
+                                                left = if (liveMode) nextFocus else speedFocus
+                                                right = fullscreenFocus
+                                            },
+                                    ) { onRefresh() }
+                                    OverlayIconButton(
+                                        "⛶", focusName = "home-fullscreen",
+                                        modifier = Modifier
+                                            .focusRequester(fullscreenFocus)
+                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-fullscreen" }
+                                            .focusProperties {
+                                                up = stageFocus; down = fullscreenFocus
+                                                left = refreshFocus; right = fullscreenFocus
+                                            },
+                                    ) {
+                                        if (liveMode && liveController?.preview != null)
+                                            liveController.maximized = true
+                                        else if (hero != null) onPlayNewscast(safeIdx)
+                                    }
                                 }
                             }
                         }
@@ -1548,88 +1600,92 @@ fun HomeScreen(
 
                     // -------- Right Vertical Headline / Up Next / Channel Card Rail --------
                     if (liveMode) {
-                        Column(Modifier.width(292.dp).fillMaxHeight()) {
+                        Column(Modifier.width(296.dp).fillMaxHeight()) {
                             val favCount = remember(liveChannels, prefs.favLive.size) {
                                 liveChannels.count { Logic.normalizeLiveName(it.name) in prefs.favLive }
                             }
                             Row(
-                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                FanousButton(
+                                Text(
                                     "All (${liveChannels.size})",
-                                    selected = !liveFavOnly,
-                                    compact = true,
-                                    focusName = "live-filter-all",
-                                    modifier = Modifier.weight(1f),
-                                ) { liveFavOnly = false }
-                                FanousButton(
+                                    color = if (!liveFavOnly) C01.TextPrimary else C01.TextDim,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (!liveFavOnly) FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { liveFavOnly = false },
+                                )
+                                Text(
                                     "★ Favorites ($favCount)",
-                                    selected = liveFavOnly,
-                                    compact = true,
-                                    focusName = "live-filter-fav",
-                                    modifier = Modifier.weight(1f),
-                                ) { liveFavOnly = true }
+                                    color = if (liveFavOnly) C01.TextPrimary else C01.TextDim,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (liveFavOnly) FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { liveFavOnly = true },
+                                )
                             }
                             if (liveFavOnly && displayedLiveChannels.isEmpty()) {
                                 Box(
                                     Modifier.weight(1f).fillMaxWidth()
-                                        .background(Noir.Panel, RoundedCornerShape(Noir.CardRadius))
-                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius))
-                                        .padding(16.dp),
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(C01.Card)
+                                        .border(1.dp, C01.CardBorder, RoundedCornerShape(12.dp))
+                                        .padding(18.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        "No favorite channels yet. Star a channel in fullscreen Live TV.",
-                                        color = Noir.Muted, fontSize = 13.sp,
+                                        "No favorite channels yet.\nStar a channel in fullscreen Live TV.",
+                                        color = C01.TextSecondary, fontSize = 13.sp,
                                     )
                                 }
                             } else {
                                 LazyColumn(
                                     Modifier.weight(1f).fillMaxWidth(),
                                     state = liveListState,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     itemsIndexed(displayedLiveChannels, key = { i, ch -> "${ch.name}_$i" }) { chIdx, ch ->
                                         val isActiveCh = liveController?.preview?.name == ch.name
                                         val isFav = Logic.normalizeLiveName(ch.name) in prefs.favLive
-                                        ArtCard(
-                                            Modifier.fillMaxWidth().height(92.dp)
-                                                .border(
-                                                    if (isActiveCh) 2.dp else 1.dp,
-                                                    if (isActiveCh) Noir.GoldLight else Noir.Line,
-                                                    RoundedCornerShape(Noir.CardRadius),
-                                                )
+                                        FeedCard(
+                                            Modifier.fillMaxWidth().height(106.dp)
                                                 .focusProperties {
                                                     left = stageFocus
                                                     if (chIdx == 0) up = resolveCatFocus()
                                                 },
-                                            onClick = { liveController?.play(ch) },
+                                            active = isActiveCh,
                                             focusName = "live-ch-$chIdx",
+                                            onClick = { liveController?.play(ch) },
                                         ) {
                                             Row(
-                                                Modifier.fillMaxSize()
-                                                    .background(if (isActiveCh) Noir.GlassHigh else Noir.Panel)
-                                                    .padding(10.dp),
+                                                Modifier.fillMaxSize().padding(12.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                                Column(Modifier.weight(1f).fillMaxHeight().padding(end = 10.dp)) {
                                                     Text(
-                                                        (if (isActiveCh) "● LIVE  ·  " else "CH ${chIdx + 1}  ·  ") +
+                                                        (if (isActiveCh) "● Live  ·  " else "") +
                                                             (if (isFav) "★ " else "") + ch.country.uppercase(),
-                                                        color = if (isActiveCh) Noir.GoldLight else Noir.Muted,
-                                                        fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                                        color = if (isActiveCh) Color(0xFFFF6B63) else C01.TextSecondary,
+                                                        fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1,
                                                     )
                                                     Spacer(Modifier.height(4.dp))
                                                     Text(
-                                                        ch.name, color = Noir.Ivory, fontSize = 14.sp,
-                                                        fontWeight = FontWeight.SemiBold, maxLines = 2,
-                                                        overflow = TextOverflow.Ellipsis,
+                                                        ch.name, color = C01.TextPrimary, fontSize = 14.sp,
+                                                        lineHeight = 18.sp, fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
                                                     )
+                                                    Spacer(Modifier.weight(1f))
+                                                    Text("CH ${chIdx + 1}", color = C01.TextDim, fontSize = 11.sp, maxLines = 1)
                                                 }
                                                 ChannelLogo(
                                                     ch.name, ch.logo,
-                                                    Modifier.size(60.dp),
+                                                    Modifier.size(72.dp).clip(RoundedCornerShape(8.dp)),
                                                     initialSize = 18.sp,
                                                 )
                                             }
@@ -1639,31 +1695,38 @@ fun HomeScreen(
                             }
                         }
                     } else {
-                        Column(Modifier.width(292.dp).fillMaxHeight()) {
+                        Column(Modifier.width(296.dp).fillMaxHeight()) {
                             Row(
-                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                FanousButton(
+                                Text(
                                     "Headlines",
-                                    selected = rightRailTab == "headlines",
-                                    compact = true,
-                                    focusName = "rail-headlines",
-                                    modifier = Modifier.weight(1f),
-                                ) { rightRailTab = "headlines" }
-                                FanousButton(
+                                    color = if (rightRailTab == "headlines") C01.TextPrimary else C01.TextDim,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (rightRailTab == "headlines") FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { rightRailTab = "headlines" },
+                                )
+                                Text(
                                     "Up Next (${queue.size})",
-                                    selected = rightRailTab == "upnext",
-                                    compact = true,
-                                    focusName = "rail-upnext",
-                                    modifier = Modifier.weight(1f),
-                                ) { rightRailTab = "upnext" }
+                                    color = if (rightRailTab == "upnext") C01.TextPrimary else C01.TextDim,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (rightRailTab == "upnext") FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { rightRailTab = "upnext" },
+                                )
                             }
                             if (rightRailTab == "upnext") {
                                 LazyColumn(
                                     Modifier.weight(1f).fillMaxWidth(),
                                     state = upNextListState,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     itemsIndexed(
                                         queue,
@@ -1672,48 +1735,42 @@ fun HomeScreen(
                                         val isCurrent = idx == safeIdx
                                         val isWatched = c.videoId in prefs.watched
                                         val age = Logic.relativeAge(c.publishedMs, System.currentTimeMillis())
-                                        ArtCard(
-                                            Modifier.fillMaxWidth().height(92.dp)
-                                                .border(
-                                                    if (isCurrent) 2.dp else 1.dp,
-                                                    if (isCurrent) Noir.GoldLight else Noir.Line,
-                                                    RoundedCornerShape(Noir.CardRadius),
-                                                )
+                                        FeedCard(
+                                            Modifier.fillMaxWidth().height(114.dp)
                                                 .focusProperties {
                                                     left = stageFocus
                                                     if (idx == 0) up = resolveCatFocus()
                                                 },
-                                            onClick = { onHeroIdx(idx) },
+                                            active = isCurrent,
                                             focusName = "upnext-$idx",
+                                            onClick = { onHeroIdx(idx) },
                                         ) {
                                             Row(
-                                                Modifier.fillMaxSize()
-                                                    .background(if (isCurrent) Noir.GlassHigh else Noir.Panel)
-                                                    .padding(10.dp),
+                                                Modifier.fillMaxSize().padding(12.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                                                Column(Modifier.weight(1f).fillMaxHeight().padding(end = 12.dp)) {
                                                     Text(
-                                                        (if (isCurrent) "▶ PLAYING · " else if (isWatched) "✓ " else "") + c.sourceName,
-                                                        color = if (isCurrent) Noir.GoldLight else Noir.Muted,
+                                                        (if (isCurrent) "▶ Playing  ·  " else if (isWatched) "✓ " else "") + c.sourceName,
+                                                        color = C01.TextSecondary,
                                                         fontSize = 11.sp, fontWeight = FontWeight.Medium,
                                                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                                                     )
-                                                    Spacer(Modifier.height(3.dp))
+                                                    Spacer(Modifier.height(4.dp))
                                                     Text(
-                                                        c.title, color = Noir.Ivory, fontSize = 13.sp,
-                                                        lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
-                                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                                        c.title, color = C01.TextPrimary, fontSize = 13.5.sp,
+                                                        lineHeight = 17.5.sp, fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 3, overflow = TextOverflow.Ellipsis,
                                                     )
+                                                    Spacer(Modifier.weight(1f))
                                                     if (age.isNotEmpty()) {
-                                                        Spacer(Modifier.height(3.dp))
-                                                        Text(age, color = Noir.Caption, fontSize = 11.sp, maxLines = 1)
+                                                        Text(age, color = C01.TextDim, fontSize = 11.sp, maxLines = 1)
                                                     }
                                                 }
                                                 Box(
-                                                    Modifier.width(78.dp).height(62.dp)
-                                                        .clip(RoundedCornerShape(6.dp))
-                                                        .background(Noir.Ink),
+                                                    Modifier.width(90.dp).height(84.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(C01.Canvas),
                                                 ) {
                                                     val thumb = c.thumb.ifBlank { "https://i.ytimg.com/vi/${c.videoId}/hqdefault.jpg" }
                                                     NetImage(thumb, Modifier.fillMaxSize())
@@ -1726,7 +1783,7 @@ fun HomeScreen(
                                 LazyColumn(
                                     Modifier.weight(1f).fillMaxWidth(),
                                     state = headlineListState,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     itemsIndexed(
                                         visibleHeadlines,
@@ -1741,18 +1798,23 @@ fun HomeScreen(
                                             playingHeadlineKey.isNotBlank() &&
                                             Logic.headlineKey(h) == playingHeadlineKey
                                         val age = Logic.relativeAge(h.publishedMs, System.currentTimeMillis())
-                                        ArtCard(
-                                            Modifier.fillMaxWidth().height(98.dp)
+                                        FeedCard(
+                                            Modifier.fillMaxWidth().height(114.dp)
                                                 .focusRequester(headReq)
-                                                .border(
-                                                    if (isPlayingHeadline) 2.dp else 1.dp,
-                                                    if (isPlayingHeadline) Noir.GoldLight else Noir.Line,
-                                                    RoundedCornerShape(Noir.CardRadius),
-                                                )
                                                 .focusProperties {
                                                     left = stageFocus
                                                     if (idx == 0) up = resolveCatFocus()
                                                 },
+                                            active = isPlayingHeadline,
+                                            focusName = "headline-$idx",
+                                            onFocus = { f ->
+                                                if (f) {
+                                                    focusedHeadline = h
+                                                    lastFocusedHead = idx
+                                                    currentFocus = "headline-$idx"
+                                                    onHeadlineFocused(h, idx)
+                                                }
+                                            },
                                             onClick = {
                                                 val key = Logic.headlineKey(h)
                                                 val now = System.currentTimeMillis()
@@ -1765,44 +1827,33 @@ fun HomeScreen(
                                                     onHeadline(h)
                                                 }
                                             },
-                                            focusName = "headline-$idx",
-                                            onFocus = { f ->
-                                                if (f) {
-                                                    focusedHeadline = h
-                                                    lastFocusedHead = idx
-                                                    currentFocus = "headline-$idx"
-                                                    onHeadlineFocused(h, idx)
-                                                }
-                                            },
                                         ) {
                                             Row(
-                                                Modifier.fillMaxSize()
-                                                    .background(if (isPlayingHeadline) Noir.GlassHigh else Noir.Panel)
-                                                    .padding(10.dp),
+                                                Modifier.fillMaxSize().padding(12.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                                                Column(Modifier.weight(1f).fillMaxHeight().padding(end = 12.dp)) {
                                                     Text(
-                                                        (if (isPlayingHeadline) "▶ PLAYING · " else "") + h.source,
-                                                        color = if (isPlayingHeadline) Noir.GoldLight else Noir.Muted,
+                                                        (if (isPlayingHeadline) "▶ Playing  ·  " else "") + h.source,
+                                                        color = C01.TextSecondary,
                                                         fontSize = 11.sp, fontWeight = FontWeight.Medium,
                                                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                                                     )
-                                                    Spacer(Modifier.height(3.dp))
+                                                    Spacer(Modifier.height(4.dp))
                                                     Text(
-                                                        h.title, color = Noir.Ivory, fontSize = 13.sp,
-                                                        lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
-                                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                                        h.title, color = C01.TextPrimary, fontSize = 13.5.sp,
+                                                        lineHeight = 17.5.sp, fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 3, overflow = TextOverflow.Ellipsis,
                                                     )
+                                                    Spacer(Modifier.weight(1f))
                                                     if (age.isNotEmpty()) {
-                                                        Spacer(Modifier.height(4.dp))
-                                                        Text(age, color = Noir.Caption, fontSize = 11.sp, maxLines = 1)
+                                                        Text(age, color = C01.TextDim, fontSize = 11.sp, maxLines = 1)
                                                     }
                                                 }
                                                 Box(
-                                                    Modifier.width(82.dp).height(66.dp)
-                                                        .clip(RoundedCornerShape(6.dp))
-                                                        .background(Noir.Ink),
+                                                    Modifier.width(90.dp).height(84.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(C01.Canvas),
                                                 ) {
                                                     if (h.thumb.isNotBlank()) {
                                                         NetImage(h.thumb, Modifier.fillMaxSize())
@@ -1820,6 +1871,8 @@ fun HomeScreen(
                 }
             }
         }
+
+        // ---------------- Search Overlay (Concept 01) ----------------
         if (searchMode) {
             val q = searchQuery.trim()
             val clipPool = allClips.ifEmpty { queue }
@@ -1843,9 +1896,9 @@ fun HomeScreen(
             }
             Box(
                 Modifier.fillMaxSize()
-                    .padding(start = 164.dp)
-                    .background(Color(0xF50D1117))
-                    .padding(20.dp),
+                    .padding(start = 169.dp)
+                    .background(Color(0xF50C1016))
+                    .padding(22.dp),
             ) {
                 Column(Modifier.fillMaxSize()) {
                     Row(
@@ -1856,47 +1909,47 @@ fun HomeScreen(
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search clips, headlines, or live channels…", color = Noir.Muted) },
+                            placeholder = { Text("Search clips, headlines, or live channels…", color = C01.TextSecondary) },
                             singleLine = true,
+                            shape = RoundedCornerShape(50),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Noir.Ivory,
-                                unfocusedTextColor = Noir.Ivory,
-                                focusedBorderColor = Noir.Gold,
-                                unfocusedBorderColor = Noir.LineLight,
-                                cursorColor = Noir.GoldLight,
-                                focusedContainerColor = Noir.Panel,
-                                unfocusedContainerColor = Noir.Panel,
+                                focusedTextColor = C01.TextPrimary,
+                                unfocusedTextColor = C01.TextPrimary,
+                                focusedBorderColor = C01.FocusRing,
+                                unfocusedBorderColor = C01.PillBorder,
+                                cursorColor = Color.White,
+                                focusedContainerColor = C01.Card,
+                                unfocusedContainerColor = C01.Card,
                             ),
                             modifier = Modifier.weight(1f),
                         )
                         if (searchQuery.isNotEmpty()) {
-                            FanousButton("Clear", compact = true, focusName = "search-clear") {
+                            CategoryPill("Clear", selected = false, focusName = "search-clear") {
                                 searchQuery = ""
                             }
                         }
-                        FanousButton("✕ Close", compact = true, focusName = "search-close") {
+                        CategoryPill("✕ Close", selected = false, focusName = "search-close") {
                             searchMode = false
                         }
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(16.dp))
                     LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (matchedChannels.isNotEmpty()) {
                             item(key = "hdr-live") {
                                 Text(
                                     "LIVE CHANNELS (${matchedChannels.size})",
-                                    color = Noir.GoldLight, fontSize = 11.sp,
+                                    color = C01.TextSecondary, fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
                                     modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
                                 )
                             }
                             itemsIndexed(matchedChannels, key = { i, ch -> "srch_ch_${ch.name}_$i" }) { _, ch ->
                                 val isFav = Logic.normalizeLiveName(ch.name) in prefs.favLive
-                                ArtCard(
-                                    Modifier.fillMaxWidth().height(64.dp)
-                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius)),
+                                FeedCard(
+                                    Modifier.fillMaxWidth().height(68.dp),
                                     onClick = {
                                         searchMode = false
                                         onToggleLive(true)
@@ -1904,14 +1957,14 @@ fun HomeScreen(
                                     },
                                 ) {
                                     Row(
-                                        Modifier.fillMaxSize().background(Noir.Panel).padding(horizontal = 12.dp),
+                                        Modifier.fillMaxSize().padding(horizontal = 14.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        ChannelLogo(ch.name, ch.logo, Modifier.size(40.dp), initialSize = 14.sp)
+                                        ChannelLogo(ch.name, ch.logo, Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)), initialSize = 14.sp)
                                         Spacer(Modifier.width(12.dp))
                                         Column(Modifier.weight(1f)) {
-                                            Text(ch.name, color = Noir.Ivory, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text((if (isFav) "★ Favorite  ·  " else "") + "LIVE  ·  ${ch.country}", color = Noir.Muted, fontSize = 11.sp, maxLines = 1)
+                                            Text(ch.name, color = C01.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text((if (isFav) "★ Favorite  ·  " else "") + "Live  ·  ${ch.country.uppercase()}", color = C01.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
                                         }
                                     }
                                 }
@@ -1921,32 +1974,31 @@ fun HomeScreen(
                             item(key = "hdr-clips") {
                                 Text(
                                     "VIDEO CLIPS (${matchedClips.size})",
-                                    color = Noir.GoldLight, fontSize = 11.sp,
+                                    color = C01.TextSecondary, fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
                                     modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
                                 )
                             }
                             itemsIndexed(matchedClips, key = { i, c -> "srch_c_${c.videoId}_$i" }) { _, c ->
-                                ArtCard(
-                                    Modifier.fillMaxWidth().height(68.dp)
-                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius)),
+                                FeedCard(
+                                    Modifier.fillMaxWidth().height(72.dp),
                                     onClick = {
                                         searchMode = false
                                         onPlayClip(c)
                                     },
                                 ) {
                                     Row(
-                                        Modifier.fillMaxSize().background(Noir.Panel).padding(horizontal = 12.dp),
+                                        Modifier.fillMaxSize().padding(horizontal = 14.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Box(Modifier.width(72.dp).height(44.dp).clip(RoundedCornerShape(4.dp)).background(Noir.Ink)) {
+                                        Box(Modifier.width(76.dp).height(48.dp).clip(RoundedCornerShape(6.dp)).background(C01.Canvas)) {
                                             val thumb = c.thumb.ifBlank { "https://i.ytimg.com/vi/${c.videoId}/hqdefault.jpg" }
                                             NetImage(thumb, Modifier.fillMaxSize())
                                         }
                                         Spacer(Modifier.width(12.dp))
                                         Column(Modifier.weight(1f)) {
-                                            Text(c.title, color = Noir.Ivory, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(c.sourceName + (if (c.videoId in prefs.watched) "  ·  ✓ Watched" else ""), color = Noir.Muted, fontSize = 11.sp, maxLines = 1)
+                                            Text(c.title, color = C01.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(c.sourceName + (if (c.videoId in prefs.watched) "  ·  ✓ Watched" else ""), color = C01.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
                                         }
                                     }
                                 }
@@ -1956,32 +2008,31 @@ fun HomeScreen(
                             item(key = "hdr-heads") {
                                 Text(
                                     "HEADLINES (${matchedHeadlines.size})",
-                                    color = Noir.GoldLight, fontSize = 11.sp,
+                                    color = C01.TextSecondary, fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
                                     modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
                                 )
                             }
                             itemsIndexed(matchedHeadlines, key = { i, h -> "srch_h_${Logic.headlineKey(h)}_$i" }) { _, h ->
-                                ArtCard(
-                                    Modifier.fillMaxWidth().height(68.dp)
-                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius)),
+                                FeedCard(
+                                    Modifier.fillMaxWidth().height(72.dp),
                                     onClick = {
                                         searchMode = false
                                         onHeadline(h)
                                     },
                                 ) {
                                     Row(
-                                        Modifier.fillMaxSize().background(Noir.Panel).padding(horizontal = 12.dp),
+                                        Modifier.fillMaxSize().padding(horizontal = 14.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Box(Modifier.width(72.dp).height(44.dp).clip(RoundedCornerShape(4.dp)).background(Noir.Ink)) {
+                                        Box(Modifier.width(76.dp).height(48.dp).clip(RoundedCornerShape(6.dp)).background(C01.Canvas)) {
                                             if (h.thumb.isNotBlank()) NetImage(h.thumb, Modifier.fillMaxSize())
                                             else InitialArt(h.source, Modifier.fillMaxSize())
                                         }
                                         Spacer(Modifier.width(12.dp))
                                         Column(Modifier.weight(1f)) {
-                                            Text(h.title, color = Noir.Ivory, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(h.source, color = Noir.Muted, fontSize = 11.sp, maxLines = 1)
+                                            Text(h.title, color = C01.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(h.source, color = C01.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
                                         }
                                     }
                                 }
@@ -1991,7 +2042,7 @@ fun HomeScreen(
                             item(key = "empty-srch") {
                                 Text(
                                     "No matches for \"$q\".",
-                                    color = Noir.Muted, fontSize = 14.sp,
+                                    color = C01.TextSecondary, fontSize = 14.sp,
                                     modifier = Modifier.padding(top = 24.dp),
                                 )
                             }
@@ -2537,7 +2588,7 @@ fun SettingsScreen(
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.18 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.19 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. No account, nothing leaves this TV.",
