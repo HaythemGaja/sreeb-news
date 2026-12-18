@@ -1,0 +1,79 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.mizan.sreebnews"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.mizan.sreebnews"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 14
+        versionName = "1.13"
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        create("pinnedDebug") {
+            storeFile = file("/home/hatch/workspace/.keystores/sreebnews-debug.keystore")
+            storePassword = "android"
+            keyAlias = "sreebnews"
+            keyPassword = "android"
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("pinnedDebug")
+        }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("pinnedDebug")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        compose = true
+    }
+    composeOptions {
+        kotlinCompilerExtensionVersion = "1.5.14"
+    }
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.0")
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.3")
+    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("androidx.media3:media3-exoplayer:1.4.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
+    implementation("androidx.media3:media3-ui:1.4.1")
+    // Fanous TV live engine: libVLC 3.6.5 (same version as fanous .141;
+    // 3.7.8 needs compileSdk 36). Flat-file AAR vendored from the Fanous
+    // gradle cache — offline cache has no videolan metadata descriptors.
+    // abiFilters above keep only armeabi-v7a + arm64-v8a native libs.
+    implementation(files("libs/libvlc-all-3.6.5.aar"))
+    // Flat-file JUnit: offline cache lacks junit metadata descriptors.
+    testImplementation(files("libs/junit-4.13.2.jar", "libs/hamcrest-core-1.3.jar"))
+}

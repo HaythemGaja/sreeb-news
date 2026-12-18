@@ -1,0 +1,1941 @@
+package com.mizan.sreebnews
+
+import android.os.Bundle
+import android.util.Log
+import android.view.KeyEvent
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Player/setup screens register a key handler; Activity dispatches to it. */
+object KeyBus {
+    var handler: ((Int) -> Boolean)? = null
+    /** Live section keys (MENU/zap) while on the one home screen. */
+    var liveHandler: ((Int) -> Boolean)? = null
+    /** v1.11 mini-player controls, active only in mini control mode. */
+    var miniHandler: ((Int) -> Boolean)? = null
+    var miniControlsOff: (() -> Unit)? = null
+    /** Repeat count of the current ACTION_DOWN (long-press detection). */
+    var repeatCount: Int = 0
+    /** Last remote press, for the Fanous hero-turn pause. */
+    var lastInputMs: Long = 0L
+}
+
+/** v1.11: refresh scope lives outside composition. v1.10 log:
+ *  "headlines stage failed: The coroutine scope left the composition"
+ *  when a tab switch disposed the composition owning the scope. */
+object AppScope {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+}
+
+class MainActivity : ComponentActivity() {
+    private var appActive by mutableStateOf(true)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { SreebApp(appActive) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        appActive = true
+    }
+
+    override fun onStop() {
+        appActive = false
+        super.onStop()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            KeyBus.lastInputMs = System.currentTimeMillis()
+            KeyBus.repeatCount = event.repeatCount
+            val mh = KeyBus.miniHandler
+            if (mh != null && mh(event.keyCode)) return true
+            val h = KeyBus.handler
+            if (h != null && h(event.keyCode)) return true
+            val lh = KeyBus.liveHandler
+            if (lh != null && lh(event.keyCode)) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+}
+
+// v1.8: Home (categorized continuous newscast + headlines) and a
+// separate Fanous Live screen, top tabs Home/Live/Settings.
+// Excursions: full-screen players, Setup, headline summary.
+enum class Screen { SETUP, HOME, LIVE, NEWSCAST, HEADLINE, SETTINGS }
+
+val setupStepNames = listOf("Your country", "Where are you?", "Places you follow",
+    "Languages", "Topics you want", "Your sources", "Local ↔ World balance")
+
+@Composable
+fun SreebApp(appActive: Boolean = true) {
+    val ctx = LocalContext.current
+    val scope = AppScope.scope
+    var prefs by remember { mutableStateOf(PrefsStore.load(ctx)) }
+    var sourcePrefsVersion by remember { mutableIntStateOf(0) }
+    var screen by remember {
+        mutableStateOf(if (prefs.setupDone || prefs.setupSkipped) Screen.HOME else Screen.SETUP)
+    }
+    var setupNav by remember { mutableStateOf(Logic.SetupNav(0)) }
+    var queue by remember { mutableStateOf<List<Clip>>(emptyList()) }
+    var headlines by remember { mutableStateOf<List<Headline>>(emptyList()) }
+    var live by remember { mutableStateOf<List<LiveChannel>>(emptyList()) }
+    var newscastStart by remember { mutableIntStateOf(0) }
+    var selectedHeadline by remember { mutableStateOf<Headline?>(null) }
+    var report by remember { mutableStateOf(FetchReport()) }
+    var loading by remember { mutableStateOf(false) }
+    var weather by remember { mutableStateOf<Repository.Weather?>(null) }
+    var statusMsg by remember { mutableStateOf("") }
+    var queueNote by remember { mutableStateOf("") }
+    var allClips by remember { mutableStateOf<List<Clip>>(emptyList()) }
+    var headlineJob by remember { mutableStateOf<Job?>(null) }
+    // v1.7: continuous categorized newscast. Category persists;
+    // hero and full-screen share queue + position.
+    var category by remember { mutableStateOf(prefs.category) }
+    // v1.9: category counts computed on Default, never in
+    // composition (v1.8 classified the 694 pool on Main).
+    var counts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    val fallbackPool = if (allClips.isEmpty()) queue else emptyList()
+    LaunchedEffect(allClips, fallbackPool, sourcePrefsVersion) {
+        val pool = allClips.ifEmpty { fallbackPool }
+        if (pool.isNotEmpty()) counts = withContext(Dispatchers.Default) {
+            val t0 = System.currentTimeMillis()
+            val c = Logic.categoryCounts(pool, prefs)
+            Perf.log("category-counts", System.currentTimeMillis() - t0,
+                "pool=${pool.size}")
+            c
+        }
+    }
+    var heroIdx by remember { mutableIntStateOf(0) }
+    // v1.11 mini player + playing highlight + headline memory.
+    var miniActive by remember { mutableStateOf(false) }
+    var miniControls by remember { mutableStateOf(false) }
+    var miniStartSec by remember { mutableDoubleStateOf(0.0) }
+    var newscastStartSec by remember { mutableDoubleStateOf(0.0) }
+    var playingHeadlineKey by remember { mutableStateOf("") }
+    var restoreHeadlineFocus by remember { mutableStateOf(false) }
+    // Headlines filtered by selected category (off Main).
+    var filteredHeadlines by remember { mutableStateOf<List<Headline>>(emptyList()) }
+    LaunchedEffect(headlines, category, prefs.country) {
+        filteredHeadlines = withContext(Dispatchers.Default) {
+            Logic.filterHeadlines(headlines, prefs, category)
+        }
+        Log.i("SreebPlayer", "headlines filter category=$category " +
+            "shown=${filteredHeadlines.size} total=${headlines.size}")
+    }
+    var lastRefillMs by remember { mutableLongStateOf(0L) }
+    // One live engine for the app; leaving Live or backgrounding stops
+    // playback so live audio never plays over Home or background.
+    val liveController = remember { LiveController(ctx) }
+    // One-audio rule: live audible => mini closes (position kept in
+    // heroIdx); mini/full clip audible => live stopped (below).
+    DisposableEffect(liveController) {
+        liveController.onPlayStart = {
+            if (miniActive) {
+                miniActive = false; miniControls = false
+                Log.i("SreebPlayer", "mini closed: live took audio")
+            }
+        }
+        onDispose { }
+    }
+    DisposableEffect(Unit) { onDispose { liveController.release() } }
+    LaunchedEffect(screen, appActive) {
+        Log.i("SreebNav", "screen=$screen tab=${Logic.tabIndex(screen)} active=$appActive")
+        if (screen != Screen.LIVE || !appActive) liveController.stop()
+    }
+
+    // v1.9: prefs save off Main using an immutable snapshot of mutable collections.
+    fun save() {
+        val snap = prefs.snapshot()
+        scope.launch(Dispatchers.IO) {
+            try { PrefsStore.save(ctx, snap) } catch (_: Exception) { }
+        }
+    }
+
+    fun rebuildQueueFromPool() {
+        sourcePrefsVersion++
+        val pool = allClips
+        if (pool.isEmpty()) return
+        val cat = category
+        scope.launch {
+            val rebuilt = withContext(Dispatchers.Default) {
+                Logic.categoryQueue(pool, prefs, cat, System.currentTimeMillis())
+            }
+            if (category == cat) {
+                queue = rebuilt
+                heroIdx = 0
+            }
+        }
+    }
+
+    /** Rebuild category queue from pool; if a queue is already
+     *  playing, keep it (position continuity) and append new clips. */
+    suspend fun applyPool(pool: List<Clip>) {
+        if (pool.isEmpty()) return
+        val current = queue
+        val cat = category
+        val merged = withContext(Dispatchers.Default) {
+            val t0 = System.currentTimeMillis()
+            val fresh = Logic.categoryQueue(pool, prefs, cat,
+                System.currentTimeMillis())
+            val out = if (current.isEmpty()) fresh
+            else {
+                val existingIds = HashSet<String>(current.size * 2)
+                for (c in current) existingIds.add(c.videoId)
+                current + fresh.filter { it.videoId !in existingIds }
+            }
+            Perf.log("apply-pool", System.currentTimeMillis() - t0,
+                "pool=${pool.size} queue=${out.size}")
+            out
+        }
+        allClips = pool
+        if (category == cat) {
+            queue = merged
+        } else {
+            val activeCat = category
+            val rebuilt = withContext(Dispatchers.Default) {
+                Logic.categoryQueue(pool, prefs, activeCat, System.currentTimeMillis())
+            }
+            if (category == activeCat) queue = rebuilt
+        }
+    }
+
+    fun selectCategory(id: String) {
+        category = id
+        prefs.category = id
+        save()
+        val pool = allClips.ifEmpty { queue }
+        // v1.9: queue rebuild (classify+sort over full pool) on
+        // Default; v1.8 ran it on Main in the click handler -> ANR.
+        scope.launch {
+            val rebuilt = withContext(Dispatchers.Default) {
+                val t0 = System.currentTimeMillis()
+                val q = Logic.categoryQueue(pool, prefs, id,
+                    System.currentTimeMillis())
+                Perf.log("category-rebuild",
+                    System.currentTimeMillis() - t0,
+                    "category=$id pool=${pool.size} queue=${q.size}")
+                q
+            }
+            if (category == id) { queue = rebuilt; heroIdx = 0 }
+            android.util.Log.i("SreebPlayer",
+                "category select=$id queue=${rebuilt.size} pool=${pool.size}")
+        }
+    }
+
+
+    fun refresh(force: Boolean = false) {
+        if (loading) return
+        loading = true
+        scope.launch {
+            val rep = FetchReport()
+            try {
+                // 1) Instant home from the derived snapshot — small TSV
+                // files, no feed/iptv parsing on the startup path.
+                val tCache = System.currentTimeMillis()
+                var needPoolHydrate = allClips.isEmpty()
+                if (queue.isEmpty() && headlines.isEmpty() && live.isEmpty()) {
+                    // v1.7: queue snapshot first, applied immediately
+                    // so the hero preview starts before headlines/live decode.
+                    val sq = SnapshotStore.loadQueue(ctx)
+                    if (sq.isNotEmpty()) {
+                        allClips = sq
+                        queue = withContext(Dispatchers.Default) {
+                            Logic.categoryQueue(sq, prefs, category,
+                                System.currentTimeMillis()) }
+                    }
+                    val (sp, sh, sl) = SnapshotStore.loadPoolHeadlinesLive(ctx)
+                    if (sp.isNotEmpty()) {
+                        allClips = sp
+                        needPoolHydrate = false
+                        if (queue.isEmpty()) {
+                            queue = withContext(Dispatchers.Default) {
+                                Logic.categoryQueue(sp, prefs, category,
+                                    System.currentTimeMillis()) }
+                        }
+                    }
+                    headlines = sh
+                    live = sl
+                }
+                rep.cacheMs = System.currentTimeMillis() - tCache
+                if (queue.isNotEmpty() || headlines.isNotEmpty())
+                    rep.fromCache = true
+                report = rep.copy()
+                Perf.summary("snapshot", rep.cacheMs,
+                    "pool=${allClips.size} queue=${queue.size} " +
+                    "headlines=${headlines.size} live=${live.size}")
+                statusMsg = if (queue.isEmpty() && headlines.isEmpty())
+                    "Loading clips · headlines · live…" else ""
+                // Hydrate full clip pool from cached XML feeds when snap_pool.tsv
+                // is absent (first launch or upgrade from v1.9) so All/counts
+                // never stay shrunk to a category snapshot subset.
+                if (needPoolHydrate || (queue.isEmpty() && headlines.isEmpty() && live.isEmpty())) {
+                    scope.launch {
+                      try {
+                        val c = Repository.cachedClips(ctx, prefs)
+                        if (c.isNotEmpty()) {
+                            val pool = c.values.flatten()
+                            applyPool(pool)
+                            SnapshotStore.savePool(ctx, pool)
+                            SnapshotStore.saveQueue(ctx, queue)
+                        }
+                      } catch (_: Exception) { }
+                    }
+                }
+                if (queue.isEmpty() && headlines.isEmpty() && live.isEmpty()) {
+                    scope.launch {
+                      try {
+                        val h = Repository.cachedHeadlines(ctx, prefs)
+                        if (headlines.isEmpty() && h.isNotEmpty()) {
+                            headlines = h
+                            SnapshotStore.saveHeadlines(ctx, h)
+                        }
+                      } catch (_: Exception) { }
+                    }
+                    scope.launch {
+                      try {
+                        val l = Repository.cachedLive(ctx, prefs)
+                        if (live.isEmpty() && l.isNotEmpty()) {
+                            live = l
+                            SnapshotStore.saveLive(ctx, l)
+                        }
+                      } catch (_: Exception) { }
+                    }
+                }
+                // Give HeroPreview WebView a short uncontested window to fetch
+                // YouTube iframe_api + first frame when snapshot is already on screen.
+                if (!force && queue.isNotEmpty()) delay(1200)
+                // 2) Network stages in parallel; each stage isolated.
+                supervisorScope {
+                    val clipsJob = async(Dispatchers.Default) {
+                        try {
+                            val clips = Repository.loadClips(ctx, prefs, rep, force)
+                            val pool = clips.values.flatten()
+                            applyPool(pool)
+                            if (pool.isNotEmpty()) SnapshotStore.savePool(ctx, pool)
+                            if (queue.isNotEmpty()) SnapshotStore.saveQueue(ctx, queue)
+                        } catch (e: Exception) {
+                            Log.i("SreebPerf", "clips stage failed: ${e.message}")
+                        }
+                        rep.lastFetchMs = System.currentTimeMillis()
+                        report = rep.copy()
+                    }
+                    val headlinesJob = async(Dispatchers.Default) {
+                        try {
+                            val h = Repository.loadHeadlines(ctx, prefs, rep, force)
+                            if (h.isNotEmpty()) {
+                                headlines = h
+                                SnapshotStore.saveHeadlines(ctx, h)
+                            }
+                        } catch (e: CancellationException) {
+                            Log.i("SreebPerf", "headlines stage cancelled")
+                        } catch (e: Exception) {
+                            Log.i("SreebPerf", "headlines stage failed: ${e.message}")
+                        }
+                        rep.lastFetchMs = System.currentTimeMillis()
+                        report = rep.copy()
+                    }
+                    val liveJob = async(Dispatchers.Default) {
+                        try {
+                            val l = Repository.loadLive(ctx, prefs, rep, force)
+                            if (l.isNotEmpty()) {
+                                live = l
+                                SnapshotStore.saveLive(ctx, l)
+                            }
+                        } catch (e: Exception) {
+                            Log.i("SreebPerf", "live stage failed: ${e.message}")
+                        }
+                        rep.lastFetchMs = System.currentTimeMillis()
+                        report = rep.copy()
+                    }
+                    val weatherJob = async(Dispatchers.Default) {
+                        try {
+                            weather = Repository.weather(prefs.lat, prefs.lon)
+                        } catch (_: Exception) { }
+                    }
+                    clipsJob.await(); headlinesJob.await()
+                    liveJob.await(); weatherJob.await()
+                }
+                rep.lastFetchMs = System.currentTimeMillis()
+                statusMsg = when {
+                    queue.isEmpty() && headlines.isEmpty() ->
+                        "No network and no cache yet — check connection, then Refresh."
+                    else -> ""
+                }
+            } catch (e: Exception) {
+                statusMsg = "Fetch problem: ${e.message ?: "unknown"} — showing what we have."
+            }
+            // Partial-snapshot guarantee even if every stage failed.
+            try { SnapshotStore.ensureFiles(ctx) } catch (_: Exception) { }
+            report = rep.copy()
+            loading = false
+            Log.i("SreebPerf", "summary refresh-done snap=${rep.cacheMs}ms " +
+                "clips=${rep.clipsMs}ms headlines=${rep.headlinesMs}ms " +
+                "live=${rep.liveMs}ms pool=${allClips.size} queue=${queue.size} " +
+                "headlines=${headlines.size} live=${live.size}")
+        }
+    }
+
+    /** Continuous refill: fresh category clips not already queued,
+     *  then oldest-watched recycle (inside categoryQueue). Also
+     *  kicks a TTL-cached background refresh at most every 10 min
+     *  so new clips keep arriving without hammering feeds. */
+    fun refillQueue(): Boolean {
+        val pool = allClips.ifEmpty { queue }
+        val current = queue
+        val cat = category
+        // v1.9: refill classify/sort on Default (was Main, called
+        // from player advance + hero advance key paths).
+        scope.launch {
+            val more = withContext(Dispatchers.Default) {
+                val t0 = System.currentTimeMillis()
+                val m = Logic.categoryQueue(pool, prefs, cat,
+                    System.currentTimeMillis(), limit = 60,
+                    excludeIds = current.map { it.videoId }.toSet())
+                Perf.log("refill-rebuild",
+                    System.currentTimeMillis() - t0,
+                    "category=$cat added=${m.size}")
+                m
+            }
+            if (category == cat && more.isNotEmpty()) queue = queue + more
+            android.util.Log.i("SreebPlayer",
+                "refill category=$cat added=${more.size} " +
+                    "queue=${queue.size}")
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastRefillMs > 10 * 60 * 1000L) {
+            lastRefillMs = now
+            refresh()
+        }
+        return pool.isNotEmpty()
+    }
+
+    fun goTab(target: Screen) {
+        if (target == screen) return
+        val t0 = System.currentTimeMillis()
+        if (screen == Screen.SETTINGS) {
+            save()
+            rebuildQueueFromPool()
+            refresh()
+        }
+        Log.i("SreebNav", "tab $screen -> $target")
+        // v1.13 single-player: entering Live closes mini (position
+        // kept in heroIdx); leaving Live resumes hero preview only.
+        if (target == Screen.LIVE && miniActive) {
+            miniActive = false; miniControls = false
+            Log.i("SreebPlayer", "mini closed: entered live (single-player)")
+        }
+        screen = target
+        Perf.summary("tab-switch", System.currentTimeMillis() - t0,
+            "to=$target")
+    }
+
+
+
+    /** Headline OK plays video: match a clip from that source's official
+     *  channel (fetching its feed on demand if needed), then the normal
+     *  queue continues after it. Never a dead-end text screen. */
+    fun playHeadline(h: Headline) {
+        // Remember last played headline for this category filter.
+        val idx = filteredHeadlines.indexOfFirst {
+            Logic.headlineKey(it) == Logic.headlineKey(h) }
+        prefs.headlinePos[category] =
+            Logic.encodeHeadlinePos(Logic.headlineKey(h), idx.coerceAtLeast(0))
+        playingHeadlineKey = Logic.headlineKey(h)
+        save()
+        headlineJob?.cancel()
+        headlineJob = scope.launch {
+            statusMsg = "Finding the clip for this headline…"
+            var pool = allClips.ifEmpty { queue }
+            var match = withContext(Dispatchers.Default) {
+                Logic.matchHeadlineClip(h, pool)
+            }
+            if (match == null || !match.exact) {
+                val ids = Logic.headlineSourceIds(h.source)
+                for (id in ids) {
+                    val src = Catalog.byId(id) ?: continue
+                    val fresh = Repository.loadSourceClips(ctx, src)
+                    if (fresh.isNotEmpty()) {
+                        pool = (pool + fresh).distinctBy { it.videoId }
+                        val m = withContext(Dispatchers.Default) {
+                            Logic.matchHeadlineClip(h, pool)
+                        }
+                        if (m != null && (match == null || m.exact)) match = m
+                        if (match?.exact == true) break
+                    }
+                }
+            }
+            statusMsg = ""
+            if (screen != Screen.HOME && screen != Screen.HEADLINE) return@launch
+            if (match == null) {
+                // No clip anywhere: summary is the honest fallback.
+                selectedHeadline = h
+                screen = Screen.HEADLINE
+                Toast.makeText(ctx, "No clip found for this headline yet",
+                    Toast.LENGTH_SHORT).show()
+            } else {
+                val rest = queue.filter { it.videoId != match.clip.videoId }
+                queue = listOf(match.clip) + rest
+                heroIdx = 0
+                queueNote = if (match.exact)
+                    "Clip for: ${h.title}"
+                else "No exact clip — latest from ${match.clip.sourceName}: ${h.title}"
+                newscastStart = 0; newscastStartSec = 0.0
+                miniActive = false; miniControls = false
+                liveController.stop()
+                screen = Screen.NEWSCAST
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    // Diagnostics always reflect the full known pool (never shrink to a category subset).
+    val diag = remember(allClips, queue, headlines, live, report, loading) {
+        Logic.diagnosticsLine(
+        clipSources = Logic.diagnosticsSourceCount(allClips, queue, report.clipsSourcesOk),
+        clips = Logic.diagnosticsClipCount(allClips, queue, report.clipsTotal),
+        headlines = headlines.size, live = live.size,
+        lastFetchMs = report.lastFetchMs, fromCache = report.fromCache,
+        loading = loading,
+        ) + listOf(
+            "snap" to report.cacheMs, "clips" to report.clipsMs,
+            "headlines" to report.headlinesMs, "live" to report.liveMs,
+        ).filter { it.second >= 0 }
+            .joinToString("") { " • ${it.first} ${it.second}ms" }
+    }
+
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            background = Noir.Ink, surface = Noir.Panel, primary = Noir.Gold,
+            onBackground = Noir.Ivory, onSurface = Noir.Ivory,
+        )
+    ) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Noir.Ink) {
+            when (screen) {
+                Screen.SETUP -> SetupScreen(
+                    prefs = prefs, nav = setupNav,
+                    onNav = { setupNav = it; save() },
+                    onFinish = {
+                        val single = setupNav.singleStep
+                        if (!single) prefs.setupDone = true
+                        save()
+                        rebuildQueueFromPool()
+                        screen = if (single) Screen.SETTINGS else Screen.HOME
+                        refresh()
+                    },
+                    onExit = {
+                        save()
+                        rebuildQueueFromPool()
+                        screen = if (setupNav.singleStep) Screen.SETTINGS else Screen.HOME
+                        refresh()
+                    },
+                    onSkip = {
+                        // v1.12: Skip persists across launches;
+                        // Finish setup button remains on Home.
+                        prefs.setupSkipped = true
+                        save()
+                        rebuildQueueFromPool()
+                        screen = Screen.HOME
+                        refresh()
+                        Log.i("SreebNav", "setup skipped (persisted)")
+                    },
+                )
+                Screen.HOME -> HomeScreen(
+                    prefs = prefs, queue = queue, counts = counts,
+                    category = category, heroIdx = heroIdx,
+                    appActive = appActive,
+                    onHeroIdx = { heroIdx = it },
+                    onCategory = { selectCategory(it) },
+                    onNeedMore = { refillQueue() },
+                    headlines = filteredHeadlines,
+                    totalHeadlines = headlines.size,
+                    playingVideoId = if (miniActive)
+                        queue.getOrNull(heroIdx)?.videoId ?: "" else "",
+                    playingHeadlineKey = playingHeadlineKey,
+                    headlineRestore = prefs.headlinePos[category],
+                    restoreHeadlineFocus = restoreHeadlineFocus,
+                    onHeadlineFocused = { h, idx ->
+                        prefs.headlinePos[category] = Logic.encodeHeadlinePos(
+                            Logic.headlineKey(h), idx); save()
+                    },
+                    miniActive = miniActive,
+                    onMiniPlayer = { startIdx ->
+                        liveController.stop()
+                        heroIdx = startIdx; miniStartSec = 0.0
+                        miniActive = true
+                        Log.i("SreebPlayer", "mini start from hero index=$startIdx owner=MINI hero=art")
+                    },
+                    weather = weather, diag = diag, loading = loading,
+                    onTab = { goTab(it) },
+                    statusMsg = statusMsg,
+                    onPlayNewscast = { startIdx ->
+                        queueNote = ""
+                        if (queue.isEmpty()) {
+                            Toast.makeText(ctx, "No clips yet — Refresh first",
+                                Toast.LENGTH_SHORT).show()
+                            refresh()
+                        } else {
+                            newscastStart = startIdx; newscastStartSec = 0.0
+                            miniActive = false; miniControls = false
+                            liveController.stop()
+                            screen = Screen.NEWSCAST
+                        }
+                    },
+                    onHeadline = { playHeadline(it) },
+                    onHeadlineInfo = { selectedHeadline = it; screen = Screen.HEADLINE },
+                    onRefresh = { refresh(force = true) },
+                    onFinishSetup = {
+                        setupNav = Logic.SetupNav(0); screen = Screen.SETUP
+                    },
+                    onConfirmPlace = {
+                        setupNav = Logic.SetupNav(1, singleStep = true)
+                        screen = Screen.SETUP
+                    },
+                )
+                Screen.LIVE -> LiveScreen(
+                    channels = live, prefs = prefs, loading = loading,
+                    controller = liveController,
+                    onPrefsChanged = { save() },
+                    weather = weather, onTab = { goTab(it) },
+                    onBackHome = { screen = Screen.HOME },
+                )
+                Screen.NEWSCAST -> NewscastScreen(
+                    queue = queue, prefs = prefs, note = queueNote,
+                    startIndex = newscastStart, category = category,
+                    appActive = appActive, startSeconds = newscastStartSec,
+                    onExit = { idx, posSec ->
+                        // Back shrinks to mini player, keeps playing.
+                        heroIdx = idx; miniStartSec = posSec
+                        miniActive = true; miniControls = false
+                        restoreHeadlineFocus = playingHeadlineKey.isNotBlank()
+                        save(); screen = Screen.HOME
+                        Log.i("SreebPlayer", "shrink to mini index=$idx pos=$posSec")
+                    },
+                    onWatched = { clip, secs, finished ->
+                        prefs.watched.add(clip.videoId)
+                        prefs.watchedOrder.remove(clip.videoId)
+                        prefs.watchedOrder.add(clip.videoId)
+                        prefs.scores[clip.sourceId] = Logic.updateScore(
+                            prefs.scores[clip.sourceId] ?: 0.0, secs, finished)
+                        save()
+                    },
+                    onNeedMore = { refillQueue() },
+                    onIndexChange = { heroIdx = it },
+                )
+                Screen.HEADLINE -> HeadlineScreen(
+                    headline = selectedHeadline,
+                    onBack = { screen = Screen.HOME },
+                    onPlay = { h -> playHeadline(h) },
+                )
+                Screen.SETTINGS -> SettingsScreen(
+                    prefs = prefs, diag = diag, weather = weather,
+                    onTab = { goTab(it) },
+                    onBack = { save(); rebuildQueueFromPool(); screen = Screen.HOME; refresh() },
+                    onRedoSetup = {
+                        setupNav = Logic.SetupNav(0); screen = Screen.SETUP
+                    },
+                    onSetupStep = { step ->
+                        setupNav = Logic.SetupNav(step, singleStep = true)
+                        screen = Screen.SETUP
+                    },
+                    onResetLearning = {
+                        prefs.scores.clear(); save(); rebuildQueueFromPool()
+                        Toast.makeText(ctx, "Learning reset", Toast.LENGTH_SHORT).show()
+                    },
+                    onClearWatched = {
+                        prefs.watched.clear(); prefs.watchedOrder.clear()
+                        save(); rebuildQueueFromPool(); refresh()
+                        Toast.makeText(ctx, "Watched history cleared",
+                            Toast.LENGTH_SHORT).show()
+                    },
+                    onSave = { save() },
+                )
+            }
+            // v1.11 mini player overlay: survives Home/Live/Settings
+            // browsing; MENU toggles its control focus.
+            if (Logic.playerOwner(screen, miniActive) ==
+                Logic.PlayerOwner.MINI && queue.isNotEmpty()) {
+                DisposableEffect(Unit) {
+                    KeyBus.miniControlsOff = { miniControls = false }
+                    onDispose { KeyBus.miniControlsOff = null }
+                }
+                DisposableEffect(miniControls) {
+                    if (!miniControls) {
+                        val prev = KeyBus.handler
+                        KeyBus.handler = { code ->
+                            if (code == KeyEvent.KEYCODE_MENU) {
+                                miniControls = true; true
+                            } else prev?.invoke(code) ?: false
+                        }
+                        onDispose { KeyBus.handler = prev }
+                    } else onDispose { }
+                }
+                Box(Modifier.fillMaxSize().padding(18.dp),
+                    contentAlignment = Alignment.BottomEnd) {
+                    MiniPlayer(
+                        queue = queue, index = heroIdx, prefs = prefs,
+                        category = category, appActive = appActive,
+                        startSeconds = miniStartSec,
+                        controlsActive = miniControls,
+                        onIndexChange = { heroIdx = it },
+                        onExpand = { idx, posSec ->
+                            newscastStart = idx; newscastStartSec = posSec
+                            miniActive = false; miniControls = false
+                            liveController.stop()
+                            screen = Screen.NEWSCAST
+                        },
+                        onClose = {
+                            miniActive = false; miniControls = false; save()
+                        },
+                        onWatched = { clip, secs, finished ->
+                            prefs.watched.add(clip.videoId)
+                            prefs.watchedOrder.remove(clip.videoId)
+                            prefs.watchedOrder.add(clip.videoId)
+                            prefs.scores[clip.sourceId] = Logic.updateScore(
+                                prefs.scores[clip.sourceId] ?: 0.0, secs, finished)
+                            save()
+                        },
+                        onNeedMore = { refillQueue() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ---------------- shared bits ----------------
+
+@Composable
+fun ClockText() {
+    var now by remember { mutableStateOf(Date()) }
+    LaunchedEffect(Unit) { while (true) { now = Date(); delay(20_000) } }
+    Text(
+        SimpleDateFormat("EEE d MMM  HH:mm", Locale.US).format(now),
+        color = Noir.IvorySoft, fontFamily = Noir.Serif, fontSize = 19.sp,
+    )
+}
+
+@Composable
+fun TopBar(prefs: UserPrefs, weather: Repository.Weather?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Sreeb ", fontFamily = Noir.Serif, fontSize = 24.sp,
+            fontWeight = FontWeight.SemiBold, color = Noir.Ivory)
+        Text("سريب", fontSize = 21.sp, fontWeight = FontWeight.SemiBold,
+            color = Noir.Gold)
+        Spacer(Modifier.width(20.dp))
+        Text("${prefs.city}, ${prefs.region} · ${Countries.byCode(prefs.country).nameEn}",
+            color = Noir.Muted, fontSize = 15.sp, letterSpacing = 1.sp)
+        Spacer(Modifier.weight(1f))
+        weather?.let {
+            val f = it.tempC * 9 / 5 + 32
+            Text("${f.toInt()}°F ${Logic.weatherLabel(it.code)}   ",
+                color = Noir.GoldLight, fontSize = 16.sp)
+        }
+        ClockText()
+    }
+}
+
+class TopTabFocus(
+    val home: FocusRequester = FocusRequester(),
+    val live: FocusRequester = FocusRequester(),
+    val settings: FocusRequester = FocusRequester(),
+)
+
+/** Top tabs Home / Live / Settings (v1.8). Deterministic Left/Right
+ *  across tabs and Up/Down to the active screen content. */
+@Composable
+fun TopTabs(
+    current: Screen,
+    tabFocus: TopTabFocus = remember { TopTabFocus() },
+    downTarget: () -> FocusRequester = { FocusRequester.Default },
+    onTab: (Screen) -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        FanousButton(
+            "⌂ Home", focusName = "tab-home",
+            primary = current == Screen.HOME,
+            selected = current == Screen.HOME,
+            modifier = Modifier
+                .focusRequester(tabFocus.home)
+                .focusProperties {
+                    left = tabFocus.home
+                    right = tabFocus.live
+                    up = tabFocus.home
+                    down = downTarget()
+                },
+        ) { onTab(Screen.HOME) }
+        FanousButton(
+            "● Live", focusName = "tab-live",
+            primary = current == Screen.LIVE,
+            selected = current == Screen.LIVE,
+            modifier = Modifier
+                .focusRequester(tabFocus.live)
+                .focusProperties {
+                    left = tabFocus.home
+                    right = tabFocus.settings
+                    up = tabFocus.live
+                    down = downTarget()
+                },
+        ) { onTab(Screen.LIVE) }
+        FanousButton(
+            "⚙ Settings", focusName = "tab-settings",
+            primary = current == Screen.SETTINGS,
+            selected = current == Screen.SETTINGS,
+            modifier = Modifier
+                .focusRequester(tabFocus.settings)
+                .focusProperties {
+                    left = tabFocus.live
+                    right = tabFocus.settings
+                    up = tabFocus.settings
+                    down = downTarget()
+                },
+        ) { onTab(Screen.SETTINGS) }
+    }
+}
+
+// ---------------- Home: Fanous highlight newscast + headlines ----------------
+
+/**
+ * v1.8 HOME screen: category row + Fanous highlight hero = My
+ * Newscast playing continuously, muted in the framed card, OK =
+ * full-screen with sound; headlines, ticker, weather/clock,
+ * diagnostics. Live moved to its own Fanous screen (top tabs).
+ * Initial focus: Play. D-pad Up: headlines -> hero -> categories
+ * -> tabs.
+ */
+@Composable
+fun HomeScreen(
+    prefs: UserPrefs, queue: List<Clip>, counts: Map<String, Int>,
+    category: String, heroIdx: Int, appActive: Boolean = true,
+    onHeroIdx: (Int) -> Unit,
+    onCategory: (String) -> Unit, onNeedMore: () -> Boolean,
+    headlines: List<Headline>,
+    totalHeadlines: Int = headlines.size,
+    playingVideoId: String = "",
+    playingHeadlineKey: String = "",
+    headlineRestore: String? = null,
+    restoreHeadlineFocus: Boolean = false,
+    onHeadlineFocused: (Headline, Int) -> Unit = { _, _ -> },
+    miniActive: Boolean = false,
+    onMiniPlayer: (Int) -> Unit = {},
+    weather: Repository.Weather?,
+    diag: String, loading: Boolean, statusMsg: String,
+    onTab: (Screen) -> Unit,
+    onPlayNewscast: (Int) -> Unit,
+    onHeadline: (Headline) -> Unit, onHeadlineInfo: (Headline) -> Unit,
+    onRefresh: () -> Unit, onFinishSetup: () -> Unit,
+    onConfirmPlace: () -> Unit,
+) {
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(headlines) {
+        while (headlines.isNotEmpty()) { delay(6000); tick++ }
+    }
+    var focusedHeadline by remember { mutableStateOf<Headline?>(null) }
+    val tabFocus = remember { TopTabFocus() }
+    val playFocus = remember { FocusRequester() }
+    val nextFocus = remember { FocusRequester() }
+    val miniFocus = remember { FocusRequester() }
+    val refreshFocus = remember { FocusRequester() }
+    val extraFocus = remember { FocusRequester() }
+    // v1.12: last focused hero button (headlines Up returns here)
+    // and current focus id for the Back ladder + logcat proof.
+    var lastHeroFocus by remember { mutableStateOf<FocusRequester?>(null) }
+    var currentFocus by remember { mutableStateOf("") }
+    fun heroReq(id: String): FocusRequester = when (id) {
+        "home-next" -> nextFocus
+        "home-mini" -> miniFocus
+        "home-refresh" -> refreshFocus
+        "home-extra" -> extraFocus
+        else -> playFocus
+    }
+    val currentFocusState by rememberUpdatedState(currentFocus)
+    DisposableEffect(Unit) {
+        KeyBus.handler = { code ->
+            when {
+                code == KeyEvent.KEYCODE_INFO && focusedHeadline != null -> {
+                    onHeadlineInfo(focusedHeadline!!); true
+                }
+                code == KeyEvent.KEYCODE_BACK &&
+                    Logic.backConsumed(Screen.HOME, currentFocusState, false) -> {
+                    // Back from anywhere on Home returns focus to
+                    // Play; only Back AT Play exits the app.
+                    try { playFocus.requestFocus() } catch (_: Exception) { }
+                    Log.i("SreebNav", "back home -> focus=home-play")
+                    true
+                }
+                else -> false
+            }
+        }
+        onDispose { KeyBus.handler = null }
+    }
+    var extraAttached by remember { mutableStateOf(false) }
+    val catRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val attachedCats = remember { mutableStateMapOf<String, Boolean>() }
+    var lastFocusedCat by remember { mutableStateOf<String?>(null) }
+    val headRequesters = remember { mutableMapOf<Int, FocusRequester>() }
+    val attachedHeads = remember { mutableStateMapOf<Int, Boolean>() }
+    var lastFocusedHead by remember { mutableIntStateOf(0) }
+
+    val visibleCats = Logic.categories.filter { (id, _) ->
+        id == "all" || (counts[id] ?: 0) > 0 || id == category
+    }
+    val visibleHeadlines = headlines.take(30)
+    val headlineListState = rememberLazyListState()
+    val restoreIdx = Logic.headlineRestoreIndex(visibleHeadlines, headlineRestore)
+
+    fun resolveCatFocus(): FocusRequester {
+        lastFocusedCat?.let { id ->
+            if (attachedCats[id] == true) return catRequesters[id] ?: FocusRequester.Default
+        }
+        if (attachedCats[category] == true)
+            return catRequesters[category] ?: FocusRequester.Default
+        val firstId = visibleCats.firstOrNull { attachedCats[it.first] == true }?.first
+            ?: return FocusRequester.Default
+        return catRequesters[firstId] ?: FocusRequester.Default
+    }
+
+    fun resolveHeadFocus(): FocusRequester {
+        if (attachedHeads[lastFocusedHead] == true)
+            return headRequesters[lastFocusedHead] ?: FocusRequester.Default
+        val firstIdx = visibleHeadlines.indices.firstOrNull { attachedHeads[it] == true }
+            ?: return FocusRequester.Default
+        return headRequesters[firstIdx] ?: FocusRequester.Default
+    }
+
+    LaunchedEffect(visibleHeadlines.size, category) {
+        if (visibleHeadlines.isNotEmpty() && restoreIdx > 0) {
+            try { headlineListState.scrollToItem(restoreIdx) } catch (_: Exception) { }
+        }
+        if (restoreHeadlineFocus && visibleHeadlines.isNotEmpty()) {
+            lastFocusedHead = restoreIdx
+            delay(150)
+            try { resolveHeadFocus().requestFocus() } catch (_: Exception) { }
+        }
+    }
+    LaunchedEffect(Unit) {
+        // Initial focus Play, retried until attached; never steals
+        // focus once the user has moved (currentFocus set).
+        repeat(6) {
+            if (currentFocus.isNotEmpty()) return@LaunchedEffect
+            try { playFocus.requestFocus() } catch (_: Exception) { }
+            delay(120)
+        }
+    }
+
+    // v1.7 CONTINUOUS hero: plays clip to its end, then next —
+    // forever (refill/recycle via onNeedMore, wrap as last resort).
+    // No timed highlight turn cutting clips mid-play.
+    var heroActionsFocused by remember { mutableStateOf(false) }
+    val safeIdx = heroIdx.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
+    val hero = queue.getOrNull(safeIdx)
+    fun heroAdvance() {
+        if (queue.isEmpty()) return
+        if (safeIdx + 2 >= queue.size) onNeedMore()
+        val next = Logic.heroNextIndex(safeIdx, queue.size)
+        if (next >= 0) {
+            onHeroIdx(next)
+            android.util.Log.i("SreebPlayer",
+                "hero continuous advance category=$category " +
+                    "index=$next queue=${queue.size}")
+        }
+    }
+    LaunchedEffect(queue.size) {
+        if (heroIdx >= queue.size && queue.isNotEmpty()) onHeroIdx(0)
+    }
+    // v1.9: counts arrive precomputed on Default (parent state);
+    // composition does no classification work.
+    Box(Modifier.fillMaxSize().background(Noir.Ink)) {
+        // Fanous HeroPrefetch pattern: warm the NEXT clip's art
+        // during this clip's dwell so the turn swaps art with text.
+        queue.getOrNull(Logic.zapStep(queue.size, safeIdx, 1))?.let { nxt ->
+            if (nxt.videoId != hero?.videoId)
+                NetImage(nxt.thumb, Modifier.size(1.dp))
+        }
+        if (hero != null) {
+            NetImage(hero.thumb, Modifier.fillMaxSize())
+            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
+                listOf(Color(0xF20E0C0B), Color(0xB30E0C0B), Color(0x660E0C0B)))))
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                listOf(Color(0x330E0C0B), Color.Transparent, Color(0xE60E0C0B)))))
+        }
+        Column(Modifier.fillMaxSize()
+            .padding(horizontal = Noir.Margin, vertical = 10.dp)) {
+            TopBar(prefs, weather)
+            Spacer(Modifier.height(6.dp))
+            TopTabs(
+                Screen.HOME,
+                tabFocus = tabFocus,
+                downTarget = {
+                    val cat = resolveCatFocus()
+                    if (cat !== FocusRequester.Default) cat else playFocus
+                },
+                onTab = onTab,
+            )
+            if (statusMsg.isNotEmpty())
+                Text(statusMsg, color = Noir.GoldLight, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 2.dp))
+            if (loading) LinearProgressIndicator(
+                Modifier.fillMaxWidth().padding(top = 4.dp).height(2.dp),
+                color = Noir.Gold, trackColor = Noir.Line)
+
+            // Category row: selecting rebuilds the continuous queue
+            // and starts playing immediately; zero-count hidden.
+            LazyRow(Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(visibleCats, key = { _, it -> it.first }) { catIdx, (id, label) ->
+                    val catReq = catRequesters.getOrPut(id) { FocusRequester() }
+                    DisposableEffect(id) {
+                        attachedCats[id] = true
+                        onDispose { attachedCats.remove(id) }
+                    }
+                    FanousButton(
+                        (if (id == category && playingVideoId.isNotBlank()) "▶ " else "") +
+                            "$label ${counts[id] ?: 0}",
+                        selected = id == category, compact = true,
+                        focusName = "category-$id",
+                        modifier = Modifier
+                            .focusRequester(catReq)
+                            .onFocusChanged {
+                                if (it.isFocused) {
+                                    lastFocusedCat = id
+                                    currentFocus = "category-$id"
+                                }
+                            }
+                            .focusProperties {
+                                up = tabFocus.live
+                                down = lastHeroFocus ?: playFocus
+                                if (catIdx == 0) left = catReq
+                                if (catIdx == visibleCats.lastIndex) right = catReq
+                            },
+                    ) { onCategory(id) }
+                }
+            }
+
+            // Highlight hero: info left below clock, preview card right.
+            Row(Modifier.fillMaxWidth().heightIn(min = 198.dp).padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1.15f)) {
+                    Text("MY NEWSCAST · ${Logic.categoryLabel(category).uppercase()} ∞", color = Noir.Gold,
+                        fontSize = 12.sp, lineHeight = 16.sp,
+                        fontWeight = FontWeight.SemiBold, letterSpacing = 3.sp)
+                    Spacer(Modifier.height(4.dp))
+                    // Reserved space with generous line height so title,
+                    // meta, and buttons never clip or squeeze each other.
+                    Text(
+                        hero?.title ?: if (loading) "Fetching your clips…"
+                            else "No clips yet — press Refresh",
+                        fontFamily = Noir.Serif, fontSize = 26.sp, lineHeight = 31.sp,
+                        fontWeight = FontWeight.SemiBold, color = Noir.Ivory,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.heightIn(min = 62.dp),
+                    )
+                    Text(
+                        if (hero != null)
+                            "${hero.sourceName}  ·  clip ${safeIdx + 1} of " +
+                                "${queue.size} ∞  ·  preview muted, OK for sound"
+                        else "",
+                        color = Noir.IvorySoft, fontSize = 15.sp, lineHeight = 20.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 4.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Row(Modifier.onFocusChanged {
+                        heroActionsFocused = it.hasFocus
+                    }) {
+                        val hasExtra = !prefs.setupDone || !prefs.placeConfirmed
+                        FanousButton("▶ Play", primary = true,
+                            focusName = "home-play",
+                            modifier = Modifier
+                                .focusRequester(playFocus)
+                                .onFocusChanged {
+                                    if (it.isFocused) {
+                                        lastHeroFocus = playFocus
+                                        currentFocus = "home-play"
+                                    }
+                                }
+                                .focusProperties {
+                                    up = resolveCatFocus()
+                                    down = if (visibleHeadlines.isNotEmpty()) resolveHeadFocus() else playFocus
+                                    left = playFocus
+                                    right = heroReq(Logic.homeButtonNeighbor("home-play", 1, hasExtra))
+                                }) {
+                            onPlayNewscast(safeIdx)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        FanousButton("Next clip", focusName = "home-next",
+                            modifier = Modifier
+                                .focusRequester(nextFocus)
+                                .onFocusChanged {
+                                    if (it.isFocused) {
+                                        lastHeroFocus = nextFocus
+                                        currentFocus = "home-next"
+                                    }
+                                }
+                                .focusProperties {
+                                    up = resolveCatFocus()
+                                    down = if (visibleHeadlines.isNotEmpty()) resolveHeadFocus() else nextFocus
+                                    left = heroReq(Logic.homeButtonNeighbor("home-next", -1, hasExtra))
+                                    right = heroReq(Logic.homeButtonNeighbor("home-next", 1, hasExtra))
+                                }) { heroAdvance() }
+                        Spacer(Modifier.width(10.dp))
+                        FanousButton("▣ Mini", focusName = "home-mini",
+                            modifier = Modifier
+                                .focusRequester(miniFocus)
+                                .onFocusChanged {
+                                    if (it.isFocused) {
+                                        lastHeroFocus = miniFocus
+                                        currentFocus = "home-mini"
+                                    }
+                                }
+                                .focusProperties {
+                                    up = resolveCatFocus()
+                                    down = if (visibleHeadlines.isNotEmpty()) resolveHeadFocus() else miniFocus
+                                    left = heroReq(Logic.homeButtonNeighbor("home-mini", -1, hasExtra))
+                                    right = heroReq(Logic.homeButtonNeighbor("home-mini", 1, hasExtra))
+                                }) { onMiniPlayer(safeIdx) }
+                        Spacer(Modifier.width(10.dp))
+                        FanousButton("⟳ Refresh", focusName = "home-refresh",
+                            modifier = Modifier
+                                .focusRequester(refreshFocus)
+                                .onFocusChanged {
+                                    if (it.isFocused) {
+                                        lastHeroFocus = refreshFocus
+                                        currentFocus = "home-refresh"
+                                    }
+                                }
+                                .focusProperties {
+                                    up = resolveCatFocus()
+                                    down = if (visibleHeadlines.isNotEmpty()) resolveHeadFocus() else refreshFocus
+                                    left = heroReq(Logic.homeButtonNeighbor("home-refresh", -1, hasExtra))
+                                    right = if (hasExtra && extraAttached)
+                                        heroReq(Logic.homeButtonNeighbor("home-refresh", 1, hasExtra))
+                                        else refreshFocus
+                                }) { onRefresh() }
+                        if (!prefs.setupDone) {
+                            DisposableEffect("finishSetup") {
+                                extraAttached = true
+                                onDispose { extraAttached = false }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            FanousButton("Finish setup", focusName = "home-extra",
+                                modifier = Modifier
+                                    .focusRequester(extraFocus)
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            lastHeroFocus = extraFocus
+                                            currentFocus = "home-extra"
+                                        }
+                                    }
+                                    .focusProperties {
+                                        up = resolveCatFocus()
+                                        down = if (visibleHeadlines.isNotEmpty()) resolveHeadFocus() else extraFocus
+                                        left = heroReq(Logic.homeButtonNeighbor("home-extra", -1, true))
+                                        right = extraFocus
+                                    }) { onFinishSetup() }
+                        } else if (!prefs.placeConfirmed) {
+                            DisposableEffect("confirmPlace") {
+                                extraAttached = true
+                                onDispose { extraAttached = false }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            FanousButton("Confirm place", focusName = "home-extra",
+                                modifier = Modifier
+                                    .focusRequester(extraFocus)
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            lastHeroFocus = extraFocus
+                                            currentFocus = "home-extra"
+                                        }
+                                    }
+                                    .focusProperties {
+                                        up = resolveCatFocus()
+                                        down = if (visibleHeadlines.isNotEmpty()) resolveHeadFocus() else extraFocus
+                                        left = heroReq(Logic.homeButtonNeighbor("home-extra", -1, true))
+                                        right = extraFocus
+                                    }) { onConfirmPlace() }
+                        }
+                    }
+                }
+                Spacer(Modifier.width(24.dp))
+                // Framed preview card: clip playing muted (Fanous
+                // highlight), OK opens full-screen newscast here.
+                Box(Modifier.width(342.dp).aspectRatio(16f / 9f)
+                    .border(2.dp, Noir.Gold,
+                        RoundedCornerShape(Noir.CardRadius + 3.dp))
+                    .padding(4.dp)
+                    .border(1.dp, Noir.GoldLight,
+                        RoundedCornerShape(Noir.CardRadius))
+                    .clip(RoundedCornerShape(Noir.CardRadius))
+                    .background(Noir.Panel)) {
+                    if (hero != null && miniActive) {
+                        // Mini owns audio/picture; hero shows art, no double play.
+                        NetImage(hero.thumb, Modifier.fillMaxSize())
+                        Box(Modifier.fillMaxSize().background(Color(0x660E0C0B)))
+                        Text("▶ PLAYING IN MINI PLAYER",
+                            color = Noir.GoldLight, fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold, letterSpacing = 2.sp,
+                            modifier = Modifier.align(Alignment.TopStart)
+                                .background(Color(0xCC0E0C0B))
+                                .padding(horizontal = 8.dp, vertical = 3.dp))
+                    } else if (hero != null)
+                        HeroPreview(hero, prefs, Modifier.fillMaxSize(),
+                            appActive = appActive, queueSize = queue.size) {
+                            heroAdvance()
+                        }
+                    else InitialArt("Sreeb", Modifier.fillMaxSize())
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            SectionHeading("Headlines · ${Logic.categoryLabel(category)} ${headlines.size} of $totalHeadlines — OK plays the clip")
+            Spacer(Modifier.height(3.dp))
+            if (headlines.isEmpty())
+                Text(if (loading) "Loading headlines…" else "No ${Logic.categoryLabel(category)} headlines right now — try All or Refresh.",
+                    color = Noir.Muted, fontSize = 14.sp,
+                    modifier = Modifier.height(92.dp))
+            else LazyRow(Modifier.height(92.dp), state = headlineListState,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                itemsIndexed(visibleHeadlines) { idx, h ->
+                    val headReq = headRequesters.getOrPut(idx) { FocusRequester() }
+                    DisposableEffect(idx) {
+                        attachedHeads[idx] = true
+                        onDispose { attachedHeads.remove(idx) }
+                    }
+                    ArtCard(
+                        Modifier.width(320.dp).fillMaxHeight()
+                            .focusRequester(headReq)
+                            .focusProperties {
+                                up = lastHeroFocus ?: playFocus
+                                down = headReq
+                                if (idx == 0) left = headReq
+                                if (idx == visibleHeadlines.lastIndex) right = headReq
+                            },
+                        onClick = { onHeadline(h) },
+                        focusName = "headline-$idx",
+                        onFocus = { f ->
+                            if (f) {
+                                focusedHeadline = h
+                                lastFocusedHead = idx
+                                currentFocus = "headline-$idx"
+                                onHeadlineFocused(h, idx)
+                            }
+                        }) {
+                        val isPlayingHeadline =
+                            playingHeadlineKey.isNotBlank() &&
+                            Logic.headlineKey(h) == playingHeadlineKey
+                        if (isPlayingHeadline) Box(
+                            Modifier.fillMaxSize()
+                                .border(3.dp, Noir.Gold, RoundedCornerShape(Noir.CardRadius)))
+                        if (h.thumb.isNotBlank())
+                            NetImage(h.thumb, Modifier.fillMaxSize())
+                        else InitialArt(h.source, Modifier.fillMaxSize())
+                        BottomScrim()
+                        Column(Modifier.align(Alignment.BottomStart)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            if (isPlayingHeadline) Text("▶ PLAYING",
+                                color = Noir.GoldLight, fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                            Text(h.source.uppercase(), color = Noir.GoldLight,
+                                fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 2.sp, maxLines = 1)
+                            Text(h.title, color = Noir.Ivory, fontSize = 16.sp,
+                                lineHeight = 20.sp,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.weight(1f))
+            if (headlines.isNotEmpty()) {
+                val h = headlines[tick % headlines.size]
+                Row(Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(Noir.ButtonRadius))
+                    .background(Noir.Smoke)
+                    .border(1.dp, Noir.Line, RoundedCornerShape(Noir.ButtonRadius))
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.width(22.dp).height(2.dp)
+                        .background(Noir.Gold))
+                    Spacer(Modifier.width(10.dp))
+                    Text("${h.source}: ${h.title}", color = Noir.IvorySoft,
+                        fontSize = 15.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Text(diag, color = Noir.Caption, fontSize = 12.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp))
+        }
+    }
+}
+
+// ---------------- Setup: fixed bottom bar, Back walks steps ----------------
+
+/** Preset places per country: city, region/state, lat/lon (weather). */
+val cityPresets: Map<String, List<Triple<String, String, Pair<Double, Double>>>> = mapOf(
+    "US" to listOf(
+        Triple("Bloomington", "Indiana", 39.1653 to -86.5264),
+        Triple("Indianapolis", "Indiana", 39.7684 to -86.1581),
+        Triple("Chicago", "Illinois", 41.8781 to -87.6298),
+        Triple("New York", "New York", 40.7128 to -74.0060),
+        Triple("Los Angeles", "California", 34.0522 to -118.2437),
+        Triple("Houston", "Texas", 29.7604 to -95.3698),
+        Triple("Miami", "Florida", 25.7617 to -80.1918),
+        Triple("Atlanta", "Georgia", 33.7490 to -84.3880),
+        Triple("Seattle", "Washington", 47.6062 to -122.3321),
+        Triple("Denver", "Colorado", 39.7392 to -104.9903),
+        Triple("Phoenix", "Arizona", 33.4484 to -112.0740),
+        Triple("Boston", "Massachusetts", 42.3601 to -71.0589),
+    ),
+    "LY" to listOf(
+        Triple("Tripoli", "Tripoli", 32.8966 to 13.1913),
+        Triple("Benghazi", "Benghazi", 32.1167 to 20.0667),
+        Triple("Misrata", "Misrata", 32.3754 to 15.0925),
+    ),
+    "EG" to listOf(
+        Triple("Cairo", "Cairo", 30.0444 to 31.2357),
+        Triple("Alexandria", "Alexandria", 31.2001 to 29.9187),
+    ),
+    "SA" to listOf(
+        Triple("Riyadh", "Riyadh", 24.7136 to 46.6753),
+        Triple("Jeddah", "Makkah", 21.4858 to 39.1925),
+    ),
+    "AE" to listOf(
+        Triple("Dubai", "Dubai", 25.2048 to 55.2708),
+        Triple("Abu Dhabi", "Abu Dhabi", 24.4539 to 54.3773),
+        Triple("Sharjah", "Sharjah", 25.3463 to 55.4209),
+    ),
+    "QA" to listOf(Triple("Doha", "Doha", 25.2854 to 51.5310)),
+    "GB" to listOf(
+        Triple("London", "London", 51.5074 to -0.1278),
+        Triple("Manchester", "Greater Manchester", 53.4808 to -2.2426),
+    ),
+    "CA" to listOf(
+        Triple("Toronto", "Ontario", 43.6532 to -79.3832),
+        Triple("Vancouver", "British Columbia", 49.2827 to -123.1207),
+        Triple("Montreal", "Quebec", 45.5017 to -73.5673),
+    ),
+    "DE" to listOf(
+        Triple("Berlin", "Berlin", 52.5200 to 13.4050),
+        Triple("Munich", "Bavaria", 48.1351 to 11.5820),
+    ),
+    "FR" to listOf(
+        Triple("Paris", "Île-de-France", 48.8566 to 2.3522),
+        Triple("Lyon", "Auvergne-Rhône-Alpes", 45.7640 to 4.8357),
+    ),
+    "TR" to listOf(
+        Triple("Istanbul", "Istanbul", 41.0082 to 28.9784),
+        Triple("Ankara", "Ankara", 39.9334 to 32.8597),
+    ),
+    "IN" to listOf(
+        Triple("New Delhi", "Delhi", 28.6139 to 77.2090),
+        Triple("Mumbai", "Maharashtra", 19.0760 to 72.8777),
+    ),
+    "PK" to listOf(
+        Triple("Karachi", "Sindh", 24.8607 to 67.0011),
+        Triple("Lahore", "Punjab", 31.5204 to 74.3587),
+        Triple("Islamabad", "Islamabad", 33.7294 to 73.0931),
+    ),
+)
+
+@Composable
+fun SetupScreen(
+    prefs: UserPrefs, nav: Logic.SetupNav,
+    onNav: (Logic.SetupNav) -> Unit, onFinish: () -> Unit, onExit: () -> Unit,
+    onSkip: () -> Unit = onExit,
+) {
+    val ctx = LocalContext.current
+    var detected by remember { mutableStateOf<String?>(null) }
+    var bump by remember { mutableIntStateOf(0) }
+    val nextFocus = remember { FocusRequester() }
+    val exitFocus = remember { FocusRequester() }
+    val skipFocus = remember { FocusRequester() }
+    val step = nav.step
+
+    fun goNext() {
+        if (step == 1) Logic.confirmPlace(prefs, prefs.city, prefs.region)
+        val n = nav.next()
+        if (n == null) onFinish() else onNav(n)
+    }
+    fun goBack() {
+        val b = nav.back()
+        if (b == null) onExit() else onNav(b)
+    }
+
+    // Back key walks setup steps; step 1 Back exits, selections kept.
+    DisposableEffect(nav) {
+        KeyBus.handler = { code ->
+            if (code == KeyEvent.KEYCODE_BACK) { goBack(); true } else false
+        }
+        onDispose { KeyBus.handler = null }
+    }
+    // Next/Done is focused on every step: always reachable, never off-screen.
+    LaunchedEffect(step, nav.singleStep) {
+        repeat(4) {
+            try { nextFocus.requestFocus() } catch (_: Exception) { }
+            delay(100)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val geo = Repository.detectLocation()
+        if (geo != null) {
+            detected = "${geo.city}, ${geo.region} (${geo.country})"
+            // A confirmed place is never overwritten by re-detect.
+            if (!nav.singleStep) {
+                Logic.applyDetectedPlace(prefs, geo.city, geo.region,
+                    geo.country, geo.lat, geo.lon)
+            }
+            bump++
+        } else detected = "Could not auto-detect — pick or edit below."
+    }
+
+    Column(Modifier.fillMaxSize().background(Noir.Ink)
+        .padding(horizontal = Noir.Margin, vertical = 20.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Sreeb ", fontFamily = Noir.Serif, fontSize = 26.sp,
+                fontWeight = FontWeight.SemiBold, color = Noir.Ivory)
+            Text("سريب", fontSize = 23.sp, color = Noir.Gold,
+                fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.width(18.dp))
+            Text("SET UP YOUR NEWSCAST", color = Noir.Muted, fontSize = 13.sp,
+                letterSpacing = 3.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.weight(1f))
+            Text(
+                if (nav.singleStep) setupStepNames[step]
+                else "Step ${step + 1} of ${setupStepNames.size} · ${setupStepNames[step]}",
+                color = Noir.GoldLight, fontSize = 15.sp)
+        }
+        // Progress rule
+        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth().height(2.dp).background(Noir.Line)) {
+            Box(Modifier.fillMaxWidth((step + 1f) / setupStepNames.size)
+                .height(2.dp).background(Noir.Gold))
+        }
+        Spacer(Modifier.height(14.dp))
+
+        // Content takes the space between header and the fixed bottom bar;
+        // long lists scroll inside it and can never push Next off-screen.
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            key(bump, step) {
+                when (step) {
+                    0 -> Column(Modifier.fillMaxSize()) {
+                        Text("Detected: ${detected ?: "detecting…"} — confirm below, " +
+                            "or pick another country. Its local + national news " +
+                            "joins your newscast.",
+                            fontSize = 16.sp, color = Noir.IvorySoft)
+                        Spacer(Modifier.height(12.dp))
+                        LazyColumn(Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(Countries.all.chunked(3)) { row ->
+                                Row(horizontalArrangement =
+                                    Arrangement.spacedBy(10.dp)) {
+                                    row.forEach { c ->
+                                        FanousButton(
+                                            "${c.flag} ${c.nameEn} ${c.nameAr}",
+                                            selected = prefs.country == c.code,
+                                        ) {
+                                            Logic.applyCountry(prefs, c.code); bump++
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    1 -> Column(Modifier.fillMaxSize()) {
+                        Text("Detected: ${detected ?: "detecting…"}",
+                            fontSize = 16.sp, color = Noir.GoldLight)
+                        Text("Your place: ${prefs.city}, ${prefs.region} " +
+                            "(${Countries.byCode(prefs.country).nameEn})" +
+                            (if (prefs.placeConfirmed)
+                                " — confirmed, auto-detect will not change it."
+                            else " — tap a city to confirm it, or type your own."),
+                            fontSize = 17.sp, color = Noir.Ivory,
+                            modifier = Modifier.padding(top = 4.dp))
+                        Spacer(Modifier.height(12.dp))
+                        val presets = cityPresets[prefs.country] ?: emptyList()
+                        LazyRow(horizontalArrangement =
+                            Arrangement.spacedBy(10.dp)) {
+                            items(presets) { (c, r, ll) ->
+                                FanousButton("$c, $r",
+                                    selected = prefs.city == c &&
+                                        prefs.region == r) {
+                                    Logic.confirmPlace(prefs, c, r,
+                                        ll.first, ll.second)
+                                    bump++
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        var cityText by remember { mutableStateOf(prefs.city) }
+                        var regionText by remember { mutableStateOf(prefs.region) }
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            OutlinedTextField(cityText, { cityText = it },
+                                label = { Text("City") },
+                                singleLine = true,
+                                modifier = Modifier.width(260.dp))
+                            OutlinedTextField(regionText, { regionText = it },
+                                label = { Text("State / region") },
+                                singleLine = true,
+                                modifier = Modifier.width(260.dp))
+                            FanousButton("Use typed place") {
+                                Logic.confirmPlace(prefs, cityText, regionText)
+                                bump++
+                                Toast.makeText(ctx,
+                                    "Place set to ${prefs.city}, ${prefs.region}",
+                                    Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                    2 -> Column(Modifier.fillMaxSize()) {
+                        Text("Separate from where you live — their national " +
+                            "news joins your newscast.",
+                            color = Noir.IvorySoft, fontSize = 16.sp)
+                        Spacer(Modifier.height(12.dp))
+                        LazyColumn(Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(Countries.all.filter { it.code != prefs.country }
+                                .chunked(3)) { row ->
+                                Row(horizontalArrangement =
+                                    Arrangement.spacedBy(10.dp)) {
+                                    row.forEach { c ->
+                                        FanousButton(
+                                            "${c.flag} ${c.nameEn} ${c.nameAr}",
+                                            selected = c.code in prefs.followCountries,
+                                        ) {
+                                            Logic.applyFollow(prefs, c.code,
+                                                c.code !in prefs.followCountries)
+                                            bump++
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    3 -> Column(Modifier.fillMaxSize()) {
+                        Text("Sources in these languages can join your newscast.",
+                            color = Noir.IvorySoft, fontSize = 16.sp)
+                        Spacer(Modifier.height(12.dp))
+                        LazyRow(horizontalArrangement =
+                            Arrangement.spacedBy(10.dp)) {
+                            items(LanguageNames.entries.toList()) { (code, label) ->
+                                FanousButton(label,
+                                    selected = code in prefs.languages) {
+                                    toggle(prefs.languages, code); bump++
+                                }
+                            }
+                        }
+                    }
+                    4 -> Column(Modifier.fillMaxSize()) {
+                        Text("What do you want more of?",
+                            color = Noir.IvorySoft, fontSize = 16.sp)
+                        Spacer(Modifier.height(12.dp))
+                        val topics = listOf("local", "national", "world",
+                            "business", "tech", "sports", "weather",
+                            "entertainment")
+                        LazyRow(horizontalArrangement =
+                            Arrangement.spacedBy(10.dp)) {
+                            items(topics) { t ->
+                                FanousButton(
+                                    t.replaceFirstChar { it.uppercase() },
+                                    selected = t in prefs.topics) {
+                                    toggle(prefs.topics, t); bump++
+                                }
+                            }
+                        }
+                    }
+                    5 -> SourcesList(prefs, Modifier.fillMaxSize()) { bump++ }
+                    6 -> Column(Modifier.fillMaxSize()) {
+                        Text("How much local vs world in My Newscast?",
+                            color = Noir.IvorySoft, fontSize = 16.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            listOf("Mostly local", "More local", "Balanced",
+                                "More world", "Mostly world")
+                                .forEachIndexed { i, label ->
+                                    FanousButton(label,
+                                        selected = prefs.balance == i) {
+                                        prefs.balance = i; bump++
+                                    }
+                                }
+                        }
+                        Text("Change anytime in Settings.",
+                            color = Noir.Muted, fontSize = 14.sp,
+                            modifier = Modifier.padding(top = 12.dp))
+                    }
+                }
+            }
+        }
+
+        // FIXED bottom bar: always visible on every step.
+        Spacer(Modifier.height(12.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Noir.Line))
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            FanousButton(
+                if (nav.singleStep) "← Back to Settings"
+                else if (step == 0) "← Exit setup" else "← Back",
+                focusName = "setup-back",
+                modifier = Modifier.focusRequester(exitFocus)
+                    .focusProperties {
+                        left = exitFocus
+                        right = if (nav.singleStep) nextFocus else skipFocus
+                    }) { goBack() }
+            Spacer(Modifier.width(12.dp))
+            if (!nav.singleStep)
+                FanousButton("Skip for now", focusName = "setup-skip",
+                    modifier = Modifier.focusRequester(skipFocus)
+                        .focusProperties {
+                            left = exitFocus; right = nextFocus
+                        }) { onSkip() }
+            Spacer(Modifier.weight(1f))
+            Text(
+                if (nav.singleStep) setupStepNames[step]
+                else "Step ${step + 1} of ${setupStepNames.size} · ${setupStepNames[step]}",
+                color = Noir.Muted, fontSize = 14.sp, letterSpacing = 1.sp)
+            Spacer(Modifier.width(18.dp))
+            FanousButton(
+                if (nav.isLast) "Done — start watching" else "Next →",
+                primary = true, focusName = "setup-next",
+                modifier = Modifier.focusRequester(nextFocus)
+                    .focusProperties {
+                        right = nextFocus
+                        left = if (nav.singleStep) exitFocus else skipFocus
+                    }) { goNext() }
+        }
+    }
+}
+
+fun toggle(set: MutableSet<String>, v: String) {
+    if (v in set) set.remove(v) else set.add(v)
+}
+
+@Composable
+fun SourcesList(prefs: UserPrefs, modifier: Modifier = Modifier,
+                onChanged: () -> Unit) {
+    val groups = Logic.groupedSources(prefs)
+    if (groups.isEmpty()) {
+        Text("No sources for this country/language yet — go Back and add a " +
+            "language or follow a country.",
+            color = Noir.IvorySoft, fontSize = 16.sp)
+        return
+    }
+    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for ((header, sources) in groups) {
+            item(key = "h_$header") {
+                SectionHeading(header,
+                    Modifier.padding(top = 14.dp, bottom = 6.dp))
+            }
+            items(sources, key = { it.id }) { src ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(Noir.ButtonRadius))
+                        .background(Noir.Glass)
+                        .padding(horizontal = 14.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        src.name + if (src.region.isNotBlank())
+                            "  (${src.region})" else "",
+                        modifier = Modifier.weight(1f), fontSize = 16.sp,
+                        color = if (src.id in prefs.hiddenSources)
+                            Noir.Muted else Noir.Ivory,
+                    )
+                    FanousButton("On",
+                        selected = src.id in prefs.enabledSources &&
+                            src.id !in prefs.hiddenSources) {
+                        if (src.id in prefs.enabledSources)
+                            prefs.enabledSources.remove(src.id)
+                        else {
+                            prefs.enabledSources.add(src.id)
+                            prefs.hiddenSources.remove(src.id)
+                        }
+                        onChanged()
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FanousButton("★ Favorite",
+                        selected = src.id in prefs.starredSources) {
+                        toggle(prefs.starredSources, src.id); onChanged()
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FanousButton("Hide",
+                        selected = src.id in prefs.hiddenSources) {
+                        toggle(prefs.hiddenSources, src.id); onChanged()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------- Settings ----------------
+
+@Composable
+fun SettingsScreen(
+    prefs: UserPrefs, diag: String, weather: Repository.Weather?,
+    onTab: (Screen) -> Unit, onBack: () -> Unit,
+    onRedoSetup: () -> Unit, onSetupStep: (Int) -> Unit,
+    onResetLearning: () -> Unit, onClearWatched: () -> Unit, onSave: () -> Unit,
+) {
+    DisposableEffect(Unit) {
+        KeyBus.handler = { code ->
+            if (code == KeyEvent.KEYCODE_BACK) { onBack(); true } else false
+        }
+        onDispose { KeyBus.handler = null }
+    }
+    val tabFocus = remember { TopTabFocus() }
+    val firstFocus = remember { FocusRequester() }
+    var firstAttached by remember { mutableStateOf(false) }
+    var settingsFocusSeen by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        repeat(6) {
+            if (settingsFocusSeen) return@LaunchedEffect
+            try { firstFocus.requestFocus() } catch (_: Exception) { }
+            delay(120)
+        }
+    }
+    Column(Modifier.fillMaxSize().background(Noir.Ink)
+        .padding(horizontal = Noir.Margin, vertical = 10.dp)) {
+        TopBar(prefs, weather)
+        Spacer(Modifier.height(6.dp))
+        TopTabs(
+            Screen.SETTINGS,
+            tabFocus = tabFocus,
+            downTarget = { if (firstAttached) firstFocus else FocusRequester.Default },
+            onTab = onTab,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text("Settings", fontFamily = Noir.Serif, fontSize = 30.sp,
+            fontWeight = FontWeight.SemiBold, color = Noir.Ivory)
+        Text("Place: ${prefs.city}, ${prefs.region} " +
+            "(${Countries.byCode(prefs.country).nameEn}) · " +
+            "Languages: ${prefs.languages.joinToString()} · " +
+            "Watched clips remembered: ${prefs.watched.size}",
+            color = Noir.Muted, fontSize = 14.sp,
+            modifier = Modifier.padding(top = 4.dp))
+        Spacer(Modifier.height(16.dp))
+        LazyColumn(Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                DisposableEffect("redoSetup") {
+                    firstAttached = true
+                    onDispose { firstAttached = false }
+                }
+                FanousButton("Redo setup (all steps)", primary = true,
+                    focusName = "settings-redo",
+                    modifier = Modifier
+                        .focusRequester(firstFocus)
+                        .onFocusChanged { if (it.isFocused) settingsFocusSeen = true }
+                        .focusProperties {
+                            up = tabFocus.settings
+                            left = firstFocus; right = firstFocus
+                        }) {
+                    onRedoSetup()
+                }
+            }
+            item {
+                SectionHeading("Change one thing",
+                    Modifier.padding(top = 10.dp, bottom = 2.dp))
+            }
+            itemsIndexed(setupStepNames) { idx, name ->
+                Row(Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(Noir.ButtonRadius))
+                    .background(Noir.Glass)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, color = Noir.Ivory, fontSize = 16.sp,
+                        modifier = Modifier.weight(1f))
+                    FanousButton("Change", focusName = "settings-change-$idx") { onSetupStep(idx) }
+                }
+            }
+            item {
+                SectionHeading("Learning", Modifier.padding(top = 10.dp))
+            }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FanousButton("Reset learning", focusName = "settings-reset") { onResetLearning() }
+                    FanousButton("Clear watched history", focusName = "settings-clear") { onClearWatched() }
+                }
+            }
+            item {
+                SectionHeading("Newscast player",
+                    Modifier.padding(top = 10.dp, bottom = 2.dp))
+            }
+            item {
+                var variant by remember { mutableIntStateOf(prefs.playerVariant) }
+                Column {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        FanousButton("Player B — youtube-nocookie (default)",
+                            focusName = "settings-player-b",
+                            selected = variant == 1) {
+                            variant = 1; prefs.playerVariant = 1
+                            prefs.playerVariantChosen = true; onSave()
+                        }
+                        FanousButton("Player A — youtube.com",
+                            focusName = "settings-player-a",
+                            selected = variant == 0) {
+                            variant = 0; prefs.playerVariant = 0
+                            prefs.playerVariantChosen = true; onSave()
+                        }
+                    }
+                    Text("Player B is the default — it plays on this TV. " +
+                        "If My Newscast has sound but no picture, switch " +
+                        "player and play again.",
+                        color = Noir.Muted, fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+            item {
+                Text(diag, color = Noir.Caption, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 14.dp))
+                Text(
+                    "Sreeb سريب v1.12 — clips play in YouTube's official player " +
+                        "from official channels; live channels from the " +
+                        "iptv-org public directory; headlines from publisher " +
+                        "RSS. No account, nothing leaves this TV.",
+                    color = Noir.Muted, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Noir.Line))
+        Row(Modifier.padding(top = 12.dp)) {
+            FanousButton("← Back to Home", primary = true, focusName = "settings-back") { onBack() }
+        }
+    }
+}
+
+// ---------------- Headline detail ----------------
+
+@Composable
+fun HeadlineScreen(headline: Headline?, onBack: () -> Unit,
+                   onPlay: (Headline) -> Unit = {}) {
+    DisposableEffect(Unit) {
+        KeyBus.handler = { code ->
+            if (code == KeyEvent.KEYCODE_BACK) { onBack(); true } else false
+        }
+        onDispose { KeyBus.handler = null }
+    }
+    val backFocus = remember { FocusRequester() }
+    val exitFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        repeat(4) {
+            try { backFocus.requestFocus() } catch (_: Exception) { }
+            delay(100)
+        }
+    }
+    Box(Modifier.fillMaxSize().background(Noir.Ink)) {
+        if (headline != null && headline.thumb.isNotBlank()) {
+            NetImage(headline.thumb, Modifier.fillMaxSize())
+            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
+                listOf(Color(0xF20E0C0B), Color(0xCC0E0C0B), Color(0x590E0C0B)))))
+        }
+        Column(Modifier.fillMaxSize()
+            .padding(horizontal = Noir.Margin, vertical = 28.dp)) {
+            if (headline == null) {
+                Text("No headline selected.", color = Noir.Ivory, fontSize = 20.sp)
+            } else {
+                Row(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1.2f)) {
+                        Text(headline.source.uppercase(), color = Noir.Gold,
+                            fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 3.sp)
+                        Spacer(Modifier.height(10.dp))
+                        Text(headline.title, fontFamily = Noir.Serif,
+                            fontSize = 32.sp, fontWeight = FontWeight.SemiBold,
+                            color = Noir.Ivory)
+                        if (headline.publishedMs > 0) Text(
+                            SimpleDateFormat("EEE d MMM, HH:mm", Locale.US)
+                                .format(Date(headline.publishedMs)),
+                            color = Noir.Muted, fontSize = 14.sp,
+                            modifier = Modifier.padding(top = 8.dp))
+                        Spacer(Modifier.height(16.dp))
+                        val summary = Logic.cleanSummary(headline.summary,
+                            headline.title)
+                        Text(
+                            summary.ifBlank {
+                                "No summary provided by ${headline.source}."
+                            },
+                            fontSize = 18.sp, color = Noir.IvorySoft,
+                            lineHeight = 26.sp)
+                    }
+                    Spacer(Modifier.width(30.dp))
+                    Box(Modifier.width(360.dp).aspectRatio(16f / 9f)
+                        .border(2.dp, Noir.Gold,
+                            RoundedCornerShape(Noir.CardRadius + 3.dp))
+                        .padding(4.dp)
+                        .border(1.dp, Noir.GoldLight,
+                            RoundedCornerShape(Noir.CardRadius))
+                        .clip(RoundedCornerShape(Noir.CardRadius))
+                        .background(Noir.Panel)) {
+                        if (headline.thumb.isNotBlank())
+                            NetImage(headline.thumb, Modifier.fillMaxSize())
+                        else InitialArt(headline.source, Modifier.fillMaxSize())
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (headline != null)
+                    FanousButton("▶ Play the clip", primary = true,
+                        focusName = "headline-play",
+                        modifier = Modifier.focusRequester(backFocus)
+                            .focusProperties {
+                                left = backFocus; right = exitFocus
+                                up = backFocus; down = backFocus
+                            }) {
+                        onPlay(headline)
+                    }
+                FanousButton("← Back", focusName = "headline-back",
+                    modifier = Modifier.focusRequester(exitFocus)
+                        .focusProperties {
+                            left = backFocus; right = exitFocus
+                            up = exitFocus; down = exitFocus
+                        }) { onBack() }
+            }
+        }
+    }
+}
