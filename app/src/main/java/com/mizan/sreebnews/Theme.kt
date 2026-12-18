@@ -12,7 +12,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,8 +39,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * Fanous TV design language (Noir & Gold), tokens taken from
@@ -137,7 +137,6 @@ fun SidebarNavItem(
                 focused = it.isFocused
                 if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
             }
-            .focusable()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -197,7 +196,6 @@ fun CategoryPill(
                 focused = it.isFocused
                 if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
             }
-            .focusable()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -252,7 +250,6 @@ fun OverlayIconButton(
                 focused = it.isFocused
                 if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
             }
-            .focusable()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -304,7 +301,6 @@ fun FeedCard(
                 onFocus(it.isFocused)
                 if (it.isFocused && focusName.isNotBlank()) Log.i("SreebNav", "focus=$focusName")
             }
-            .focusable()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -460,7 +456,6 @@ fun FanousButton(
                 if (it.isFocused && focusName.isNotBlank())
                     Log.i("SreebNav", "focus=$focusName")
             }
-            .focusable()
             .clickable(interactionSource = remember { MutableInteractionSource() },
                 indication = null) { onClick() }
             .padding(horizontal = if (compact) 10.dp else 16.dp,
@@ -504,7 +499,6 @@ fun ArtCard(
                 if (it.isFocused && focusName.isNotBlank())
                     Log.i("SreebNav", "focus=$focusName")
             }
-            .focusable()
             .clickable(interactionSource = remember { MutableInteractionSource() },
                 indication = null) { onClick() },
     ) { content() }
@@ -540,27 +534,48 @@ private fun decodeDownsampledBitmap(bytes: ByteArray, maxPx: Int = 640): Bitmap?
 private fun decodeDownsampled(bytes: ByteArray, maxPx: Int = 640): ImageBitmap? =
     decodeDownsampledBitmap(bytes, maxPx)?.asImageBitmap()
 
-private fun fetchThumbBytes(ctx: android.content.Context, url: String): ByteArray? {
+private val artworkRequests = Semaphore(3)
+private val artworkCacheLock = Any()
+private fun thumbFile(ctx: android.content.Context, url: String): java.io.File {
     val dir = java.io.File(ctx.cacheDir, "thumbs").apply { mkdirs() }
-    val file = java.io.File(dir, url.hashCode().toUInt().toString(16) + ".img")
-    if (file.exists() && file.length() > 0) return file.readBytes()
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+    return java.io.File(dir, digest.joinToString("") { "%02x".format(it) } + ".img")
+}
+
+private fun fetchThumbBytes(ctx: android.content.Context, url: String): ByteArray? {
+    if (!Logic.isHttpResource(url, secureOnly = true)) return null
+    val limit = 4 * 1024 * 1024
+    val file = thumbFile(ctx, url)
+    synchronized(artworkCacheLock) {
+        if (file.exists() && file.length() in 1..limit.toLong()) {
+            file.inputStream().use { NetLimits.bytes(it, limit) }?.let { return it }
+        }
+    }
     var c: HttpURLConnection? = null
     return try {
-        c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 6000; c.readTimeout = 6000
-        c.setRequestProperty("User-Agent", "SreebNews/1.4")
-        if (c.responseCode !in 200..299) null
-        else c.inputStream.use { it.readBytes() }
+        c = openHttpsResponse(url, 6000, "SreebNews/1.22 (Android TV)") ?: return null
+        c.inputStream.use { NetLimits.bytes(it, limit) }
     } finally {
         try { c?.disconnect() } catch (_: Exception) { }
     }
 }
 
 private fun cacheThumbIfValid(ctx: android.content.Context, url: String, bytes: ByteArray) {
-    val dir = java.io.File(ctx.cacheDir, "thumbs").apply { mkdirs() }
-    val file = java.io.File(dir, url.hashCode().toUInt().toString(16) + ".img")
-    if (!file.exists()) {
-        try { file.writeBytes(bytes) } catch (_: Exception) { }
+    val file = thumbFile(ctx, url)
+    synchronized(artworkCacheLock) {
+        if (file.exists()) return
+        try {
+            val entries = file.parentFile?.listFiles { f -> f.name.endsWith(".img") }
+                ?.sortedBy { it.lastModified() }.orEmpty()
+            var total = entries.sumOf { it.length() }
+            var count = entries.size
+            for (entry in entries) {
+                if (total + bytes.size <= 32L * 1024 * 1024 && count < 150) break
+                val size = entry.length()
+                if (entry.delete()) { total -= size; count-- }
+            }
+            if (total + bytes.size <= 32L * 1024 * 1024 && count < 150) file.writeBytes(bytes)
+        } catch (_: Exception) { }
     }
 }
 
@@ -577,12 +592,14 @@ fun NetImage(url: String, modifier: Modifier = Modifier,
     LaunchedEffect(url) {
         if (url.isBlank() || bmp != null) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
-            try {
-                val bytes = fetchThumbBytes(ctx, url) ?: return@withContext null
-                val decoded = decodeDownsampled(bytes)
-                if (decoded != null) cacheThumbIfValid(ctx, url, bytes)
-                decoded
-            } catch (_: Exception) { null }
+            artworkRequests.withPermit {
+                try {
+                    val bytes = fetchThumbBytes(ctx, url) ?: return@withPermit null
+                    val decoded = decodeDownsampled(bytes)
+                    if (decoded != null) cacheThumbIfValid(ctx, url, bytes)
+                    decoded
+                } catch (_: Exception) { null }
+            }
         }
         if (loaded != null) {
             imageCache.put(url, loaded)

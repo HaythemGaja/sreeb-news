@@ -1,5 +1,6 @@
 package com.mizan.sreebnews
 
+import java.net.URI
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -163,41 +164,45 @@ object Logic {
     // ---------- Minimal JSON parser (objects/arrays/strings/numbers/bools/null) ----------
     fun parseJson(text: String): Any? {
         val p = JsonParser(text)
-        return try { p.value() } catch (_: Exception) { null }
+        return try { p.document() } catch (_: IllegalArgumentException) { null }
+            catch (_: IndexOutOfBoundsException) { null }
     }
 
     private class JsonParser(private val s: String) {
         private var i = 0
         private fun ws() { while (i < s.length && s[i].isWhitespace()) i++ }
-        fun value(): Any? {
-            ws(); if (i >= s.length) return null
+        fun document(): Any? {
+            val root = value(0)
+            ws(); require(i == s.length)
+            return root
+        }
+        private fun value(depth: Int): Any? {
+            ws(); require(depth <= 64 && i < s.length)
             return when (s[i]) {
-                '{' -> obj(); '[' -> arr(); '"' -> str()
+                '{' -> obj(depth); '[' -> arr(depth); '"' -> str()
                 't' -> { lit("true"); true }; 'f' -> { lit("false"); false }
                 'n' -> { lit("null"); null }; else -> num()
             }
         }
         private fun lit(w: String) { require(s.startsWith(w, i)); i += w.length }
-        private fun obj(): Map<String, Any?> {
+        private fun obj(depth: Int): Map<String, Any?> {
             val m = LinkedHashMap<String, Any?>(); i++; ws()
             if (i < s.length && s[i] == '}') { i++; return m }
             while (true) {
                 ws(); val k = str(); ws(); require(i < s.length && s[i] == ':'); i++
-                m[k] = value(); ws()
+                m[k] = value(depth + 1); ws()
                 if (i < s.length && s[i] == ',') { i++; continue }
-                if (i < s.length && s[i] == '}') { i++; break }
-                break
+                require(i < s.length && s[i] == '}'); i++; break
             }
             return m
         }
-        private fun arr(): List<Any?> {
+        private fun arr(depth: Int): List<Any?> {
             val l = mutableListOf<Any?>(); i++; ws()
             if (i < s.length && s[i] == ']') { i++; return l }
             while (true) {
-                l.add(value()); ws()
+                l.add(value(depth + 1)); ws()
                 if (i < s.length && s[i] == ',') { i++; continue }
-                if (i < s.length && s[i] == ']') { i++; break }
-                break
+                require(i < s.length && s[i] == ']'); i++; break
             }
             return l
         }
@@ -212,32 +217,37 @@ object Logic {
                     return res
                 }
                 if (c == '\\') break
+                require(c >= ' ')
                 i++
             }
-            if (i >= s.length) return s.substring(start)
+            require(i < s.length)
             val sb = StringBuilder(s.substring(start, i))
             while (i < s.length) {
                 val c = s[i++]
                 when {
                     c == '"' -> return sb.toString()
-                    c == '\\' && i < s.length -> when (val e = s[i++]) {
+                    c == '\\' && i < s.length -> when (s[i++]) {
                         '"' -> sb.append('"'); '\\' -> sb.append('\\'); '/' -> sb.append('/')
                         'b' -> sb.append('\b'); 'f' -> sb.append('\u000C')
                         'n' -> sb.append('\n'); 'r' -> sb.append('\r'); 't' -> sb.append('\t')
-                        'u' -> if (i + 4 <= s.length) {
-                            sb.append(s.substring(i, i + 4).toIntOrNull(16)?.toChar() ?: '?'); i += 4
+                        'u' -> {
+                            require(i + 4 <= s.length)
+                            sb.append(requireNotNull(s.substring(i, i + 4).toIntOrNull(16)).toChar())
+                            i += 4
                         }
-                        else -> sb.append(e)
+                        else -> throw IllegalArgumentException("Invalid JSON escape")
                     }
-                    else -> sb.append(c)
+                    else -> { require(c >= ' '); sb.append(c) }
                 }
             }
-            return sb.toString()
+            throw IllegalArgumentException("Unterminated JSON string")
         }
         private fun num(): Double {
             val start = i
             while (i < s.length && s[i] in "-+0123456789.eE") i++
-            return s.substring(start, i).toDoubleOrNull() ?: 0.0
+            val token = s.substring(start, i)
+            require(token.isNotEmpty() && token[0] in "-0123456789")
+            return requireNotNull(token.toDoubleOrNull()?.takeIf { it.isFinite() })
         }
     }
 
@@ -304,6 +314,13 @@ object Logic {
         return candidates to wantedIds
     }
 
+    fun isHttpResource(url: String, secureOnly: Boolean = false): Boolean = try {
+        val parsed = URI(url)
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        !parsed.host.isNullOrBlank() && parsed.userInfo == null &&
+            (scheme == "https" || (!secureOnly && scheme == "http"))
+    } catch (_: Exception) { false }
+
     private fun buildIptvStreamMap(
         streamsJson: String,
         wantedIds: Set<String>,
@@ -312,7 +329,7 @@ object Logic {
         for (s in asList(parseJson(streamsJson))) {
             val m = asMap(s) ?: continue
             val ch = asStr(m["channel"]); val url = asStr(m["url"])
-            if (ch.isEmpty() || url.isEmpty() || ch !in wantedIds) continue
+            if (ch !in wantedIds || !isHttpResource(url)) continue
             raw.getOrPut(ch) { mutableListOf() }.add(url)
         }
         val out = HashMap<String, List<String>>(raw.size)
@@ -452,7 +469,13 @@ object Logic {
     /** Switch country: keep stars/hidden/scores/watched, auto-enable the new
      *  country's local+national sources, add its primary language. */
     fun applyCountry(prefs: UserPrefs, code: String) {
-        prefs.country = code.uppercase()
+        val next = code.uppercase(Locale.ROOT)
+        if (prefs.country != next) {
+            prefs.city = ""; prefs.region = ""
+            prefs.lat = Double.NaN; prefs.lon = Double.NaN
+            prefs.placeConfirmed = false
+        }
+        prefs.country = next
         prefs.languages.add(Countries.byCode(code).primaryLang)
         for (src in Catalog.sources) {
             if (src.country == prefs.country && src.level != Level.WORLD &&
@@ -670,21 +693,30 @@ object Logic {
     ): Boolean {
         if (prefs.placeConfirmed || prefs.setupDone) return false
         if (city.isBlank()) return false
+        if (Countries.isKnown(country)) applyCountry(prefs, country)
         prefs.city = city; prefs.region = region
         prefs.lat = lat; prefs.lon = lon
-        if (Countries.isKnown(country)) applyCountry(prefs, country)
         return true
     }
 
     /** Confirm the place the user picked/typed: sticks forever after. */
     fun confirmPlace(prefs: UserPrefs, city: String, region: String,
                      lat: Double? = null, lon: Double? = null) {
-        if (city.isNotBlank()) prefs.city = city.trim()
-        if (region.isNotBlank()) prefs.region = region.trim()
-        if (lat != null) prefs.lat = lat
-        if (lon != null) prefs.lon = lon
-        prefs.placeConfirmed = true
+        val normalizedCity = city.trim().ifBlank { prefs.city }
+        val normalizedRegion = region.trim().ifBlank { prefs.region }
+        val placeChanged = normalizedCity != prefs.city || normalizedRegion != prefs.region
+        prefs.city = normalizedCity
+        prefs.region = normalizedRegion
+        if (lat != null && lon != null && validCoordinates(lat, lon)) {
+            prefs.lat = lat; prefs.lon = lon
+        } else if (placeChanged) {
+            prefs.lat = Double.NaN; prefs.lon = Double.NaN
+        }
+        prefs.placeConfirmed = prefs.city.isNotBlank()
     }
+
+    fun validCoordinates(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0
 
     // ---------- Headline -> clip matching ----------
     private val stopWords = setOf(
@@ -1217,6 +1249,16 @@ object Logic {
         if (joinsScript(text)) 0f else spacing
 
     /** Mirrors Fanous Failover.order: remembered working URL first (if still in list), then others. */
+    enum class LiveEngine { VLC, EXO }
+    data class LiveAttempt(val engine: LiveEngine, val urlIndex: Int)
+
+    /** VLC exhausts its URLs, then Exo exhausts its own; never bounce between engines. */
+    fun nextLiveAttempt(current: LiveAttempt, urlCount: Int): LiveAttempt? = when {
+        current.urlIndex + 1 in 0 until urlCount -> current.copy(urlIndex = current.urlIndex + 1)
+        urlCount > 0 && current.engine == LiveEngine.VLC -> LiveAttempt(LiveEngine.EXO, 0)
+        else -> null
+    }
+
     fun orderedLiveUrls(urls: List<String>, rememberedUrl: String?): List<String> {
         if (urls.isEmpty()) return emptyList()
         if (rememberedUrl.isNullOrBlank() || rememberedUrl !in urls) return urls.distinct()

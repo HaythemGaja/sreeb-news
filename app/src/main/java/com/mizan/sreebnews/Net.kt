@@ -2,6 +2,8 @@ package com.mizan.sreebnews
 
 import android.content.Context
 import android.util.Log
+import android.util.AtomicFile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -10,7 +12,11 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InputStream
+import java.io.ByteArrayOutputStream
+import java.io.Reader
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 
 /** Stage timing with thread name, so an on-TV logcat proves no
@@ -28,34 +34,94 @@ object Perf {
     }
 }
 
+internal object NetLimits {
+    fun text(reader: Reader, maxChars: Int): String? {
+        val out = StringBuilder()
+        val buffer = CharArray(8192)
+        while (true) {
+            val n = reader.read(buffer)
+            if (n < 0) return out.toString()
+            if (n > maxChars - out.length) return null
+            out.append(buffer, 0, n)
+        }
+    }
+
+    fun bytes(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) return out.toByteArray()
+            if (n > maxBytes - out.size()) return null
+            out.write(buffer, 0, n)
+        }
+    }
+}
+
+/** Follow a bounded number of redirects without ever making a cleartext request. */
+internal fun openHttpsResponse(url: String, timeout: Int, userAgent: String): HttpURLConnection? {
+    var current = url
+    repeat(6) {
+        if (!Logic.isHttpResource(current, secureOnly = true)) return null
+        val connection = URL(current).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = minOf(timeout, 5000)
+            connection.readTimeout = timeout
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("User-Agent", userAgent)
+            when (connection.responseCode) {
+                in 200..299 -> return connection
+                301, 302, 303, 307, 308 -> {
+                    val location = connection.getHeaderField("Location") ?: return null.also { connection.disconnect() }
+                    current = URI(current).resolve(location).toString()
+                }
+                else -> return null.also { connection.disconnect() }
+            }
+        } catch (e: Exception) {
+            connection.disconnect()
+            throw e
+        }
+        connection.disconnect()
+    }
+    return null
+}
+
 object Net {
     private val cacheNameRegex = Regex("[^A-Za-z0-9_.-]")
-    suspend fun fetch(url: String, timeoutMs: Int = 12000): String? =
+    private const val TEXT_LIMIT = 2 * 1024 * 1024
+    private const val DIRECTORY_LIMIT = 12 * 1024 * 1024
+    private val cacheWriteLock = Any()
+    suspend fun fetch(url: String, timeoutMs: Int = 12000, maxChars: Int = TEXT_LIMIT): String? =
         withContext(Dispatchers.IO) {
             var c: HttpURLConnection? = null
             try {
-                c = URL(url).openConnection() as HttpURLConnection
-                c.connectTimeout = minOf(timeoutMs, 5000)
-                c.readTimeout = timeoutMs
-                c.instanceFollowRedirects = true
-                c.setRequestProperty("User-Agent", "SreebNews/1.5 (Android TV)")
-                c.setRequestProperty("Accept", "*/*")
-                if (c.responseCode !in 200..299) return@withContext null
-                c.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            } catch (_: Exception) { null }
+                c = openHttpsResponse(url, timeoutMs, "SreebNews/1.22 (Android TV)") ?: return@withContext null
+                c.inputStream.bufferedReader(Charsets.UTF_8).use { NetLimits.text(it, maxChars) }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
             finally { try { c?.disconnect() } catch (_: Exception) { } }
         }
 
     private fun cacheFile(ctx: Context, name: String) =
         File(ctx.cacheDir, name.replace(cacheNameRegex, "_"))
 
-    fun readCache(ctx: Context, name: String): String? = try {
-        val f = cacheFile(ctx, name)
-        if (f.exists()) f.readText() else null
-    } catch (_: Exception) { null }
+    fun readCache(ctx: Context, name: String): String? = synchronized(cacheWriteLock) {
+        try {
+            AtomicFile(cacheFile(ctx, name)).openRead().bufferedReader(Charsets.UTF_8).use {
+                NetLimits.text(it, if (name.startsWith("iptv_")) DIRECTORY_LIMIT else TEXT_LIMIT)
+            }
+        } catch (_: Exception) { null }
+    }
 
     fun writeCache(ctx: Context, name: String, text: String) {
-        try { cacheFile(ctx, name).writeText(text) } catch (_: Exception) { }
+        synchronized(cacheWriteLock) {
+            val file = AtomicFile(cacheFile(ctx, name))
+            val stream = try { file.startWrite() } catch (_: Exception) { return }
+            try {
+                stream.write(text.toByteArray(Charsets.UTF_8))
+                file.finishWrite(stream)
+            } catch (_: Exception) { file.failWrite(stream) }
+        }
     }
 
     fun cacheAgeMs(ctx: Context, name: String): Long {
@@ -85,8 +151,15 @@ object Net {
     ): Pair<String?, Boolean> = withContext(Dispatchers.IO) {
         // writeCache/readCache here too: v1.4 wrote multi-MB cache files
         // on Main after fetch() returned to the Main context.
-        val fresh = fetch(url, timeoutMs)
-        if (fresh != null && fresh.isNotBlank()) {
+        val fresh = fetch(url, timeoutMs, if (cacheName.startsWith("iptv_")) DIRECTORY_LIMIT else TEXT_LIMIT)
+        val bodyStart = fresh?.trimStart()?.firstOrNull()
+        val plausible = when {
+            cacheName.endsWith(".json") -> bodyStart == '['
+            cacheName.endsWith(".xml") -> fresh != null && bodyStart == '<' &&
+                (fresh.contains("<rss", ignoreCase = true) || fresh.contains("<rdf:RDF", ignoreCase = true))
+            else -> fresh != null && fresh.isNotBlank()
+        }
+        if (fresh != null && plausible) {
             writeCache(ctx, cacheName, fresh)
             return@withContext fresh to false
         }
@@ -395,6 +468,7 @@ object Repository {
 
     suspend fun weather(lat: Double, lon: Double): Weather? =
         withContext(Dispatchers.IO) {
+            if (!Logic.validCoordinates(lat, lon)) return@withContext null
             val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
                 "&current=temperature_2m,weather_code"
             val text = Net.fetch(url, 8000) ?: return@withContext null
@@ -555,7 +629,7 @@ object PrefsStore {
         sp.getStringSet("starredSources", null)?.let { p.starredSources = it.toMutableSet() }
         sp.getStringSet("hiddenSources", null)?.let { p.hiddenSources = it.toMutableSet() }
         p.balance = sp.getInt("balance", 2)
-        p.placeConfirmed = sp.getBoolean("placeConfirmed", false) || p.setupDone
+        p.placeConfirmed = sp.getBoolean("placeConfirmed", p.setupDone) && p.city.isNotBlank()
         p.playerVariantChosen = sp.getBoolean("playerVariantChosen", false)
         p.playerVariant = Logic.migratePlayerVariant(
             if (sp.contains("playerVariant")) sp.getInt("playerVariant", 1)

@@ -12,7 +12,6 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -74,7 +73,10 @@ class LiveController(private val ctx: Context) {
     var showOverlay by mutableStateOf(true)
     var engineName by mutableStateOf("none")
     var isPlaying by mutableStateOf(false)
-    private var urlIdx = 0
+    private var attempt: Logic.LiveAttempt? = null
+    private var generation = 0L
+    private var timeout: Runnable? = null
+    private var ready = false
     private var vlc: LibVLC? = null
     private var vlcPlayer: MediaPlayer? = null
     private var vlcActive by mutableStateOf(false)
@@ -86,6 +88,7 @@ class LiveController(private val ctx: Context) {
     var onChannelFailed: (LiveChannel) -> Unit = {}
     /** v1.11 one-audio: called when live starts audible playback. */
     var onPlayStart: () -> Unit = {}
+    var onUserTune: () -> Unit = {}
     var paused by mutableStateOf(false)
     var muted by mutableStateOf(false)
     var volume by mutableIntStateOf(100)
@@ -99,22 +102,6 @@ class LiveController(private val ctx: Context) {
             val engine = LibVLC(ctx.applicationContext,
                 arrayListOf("--network-caching=800"))
             val mp = MediaPlayer(engine)
-            mp.setEventListener { event ->
-                when (event.type) {
-                    MediaPlayer.Event.Playing, MediaPlayer.Event.Vout ->
-                        mainHandler.post {
-                            preview?.let { ch ->
-                                activeUrls.getOrNull(urlIdx)?.let { u ->
-                                    onUrlWorked(Logic.normalizeLiveName(ch.name), u)
-                                }
-                            }
-                            Log.i("SreebLive", "vlc playing ${preview?.name}")
-                        }
-                    MediaPlayer.Event.EncounteredError,
-                    MediaPlayer.Event.EndReached ->
-                        mainHandler.post { onStreamError("vlc") }
-                }
-            }
             vlc = engine; vlcPlayer = mp; vlcActive = true; engineName = "libVLC"
             Log.i("SreebLive", "libVLC engine started")
             true
@@ -133,16 +120,14 @@ class LiveController(private val ctx: Context) {
         val p = ExoPlayer.Builder(ctx).build().apply { playWhenReady = true }
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY && isPlaying) {
-                    preview?.let { ch ->
-                        activeUrls.getOrNull(urlIdx)?.let { u ->
-                            onUrlWorked(Logic.normalizeLiveName(ch.name), u)
-                        }
-                    }
+                if (playbackState == Player.STATE_READY && p.currentMediaItem?.mediaId == generation.toString()) {
+                    reportReady(generation, Logic.LiveEngine.EXO)
                 }
             }
             override fun onPlayerError(error: PlaybackException) {
-                onStreamError("exo")
+                if (p.currentMediaItem?.mediaId == generation.toString()) {
+                    onStreamError(generation, Logic.LiveEngine.EXO)
+                }
             }
         })
         exo = p; engineName = "ExoPlayer"
@@ -179,68 +164,108 @@ class LiveController(private val ctx: Context) {
         } catch (_: Throwable) { }
     }
 
-    fun detachSurface() {
+    fun detachSurface(view: SurfaceView? = null) {
+        if (view != null && surface !== view) return
         try { vlcPlayer?.vlcVout?.detachViews() } catch (_: Throwable) { }
         surface = null
     }
 
-    fun play(ch: LiveChannel, urlIndex: Int = 0) {
-        val ordered = if (urlIndex == 0) {
-            Logic.orderedLiveUrls(ch.urls, urlMemory(Logic.normalizeLiveName(ch.name)))
-        } else {
-            activeUrls.ifEmpty { ch.urls }
-        }
-        activeUrls = ordered
-        val url = ordered.getOrNull(urlIndex) ?: run {
-            preview = ch; urlIdx = urlIndex; isPlaying = false; paused = false
-            onChannelFailed(ch)
-            return
-        }
+    fun play(ch: LiveChannel, afterFailure: Boolean = false) {
+        if (!afterFailure) onUserTune()
         val prev = preview
         if (prev != null && Logic.normalizeLiveName(prev.name) != Logic.normalizeLiveName(ch.name)) {
             lastChannel = prev
         }
-        preview = ch; urlIdx = urlIndex; isPlaying = true; paused = false
-        onPlayStart()
-        Log.i("SreebLive", "play ${ch.name} urlIdx=$urlIndex engine=$engineName")
-        if (ensureVlc()) {
-            try {
-                try { exo?.stop() } catch (_: Throwable) { }
-                val mp = vlcPlayer!!
-                surface?.let { attachSurface(it) }
-                val media = Media(vlc, Uri.parse(url))
-                mp.media = media
-                media.release()
-                mp.volume = if (muted) 0 else volume
-                surface?.let { sv -> updateSurfaceSize(sv.width, sv.height) }
-                mp.play()
-                engineName = "libVLC"
-                return
-            } catch (t: Throwable) {
-                Log.w("SreebLive", "vlc play failed: ${t.message}")
-            }
+        preview = ch
+        activeUrls = Logic.orderedLiveUrls(ch.urls.filter { Logic.isHttpResource(it) }, urlMemory(Logic.normalizeLiveName(ch.name)))
+        if (activeUrls.isEmpty()) {
+            stop()
+            mainHandler.post { if (preview == ch && !isPlaying) onChannelFailed(ch) }
+            return
         }
-        vlcActive = false
-        try { vlcPlayer?.stop() } catch (_: Throwable) { }
-        val p = ensureExo()
-        p.volume = if (muted) 0f else volume / 100f
-        p.setMediaItem(MediaItem.fromUri(url)); p.prepare(); p.play()
+        paused = false
+        onPlayStart()
+        startAttempt(Logic.LiveAttempt(Logic.LiveEngine.VLC, 0))
+    }
+
+    private fun cancelTimeout() {
+        timeout?.let(mainHandler::removeCallbacks)
+        timeout = null
+    }
+
+    private fun startAttempt(next: Logic.LiveAttempt) {
+        val url = activeUrls.getOrNull(next.urlIndex) ?: return
+        cancelTimeout()
+        val id = ++generation
+        attempt = next
+        ready = false
+        isPlaying = true
+        Log.i("SreebLive", "tune ${preview?.name} attempt=${next.engine}/${next.urlIndex}")
+        timeout = Runnable { onStreamError(id, next.engine) }.also { mainHandler.postDelayed(it, 15_000) }
+        try {
+            when (next.engine) {
+                Logic.LiveEngine.VLC -> {
+                    exo?.stop()
+                    if (!ensureVlc()) {
+                        startAttempt(Logic.LiveAttempt(Logic.LiveEngine.EXO, 0))
+                        return
+                    }
+                    val mp = requireNotNull(vlcPlayer)
+                    mp.setEventListener(null)
+                    mp.stop()
+                    mp.setEventListener { event ->
+                        when (event.type) {
+                            MediaPlayer.Event.Playing -> mainHandler.post { reportReady(id, next.engine) }
+                            MediaPlayer.Event.EncounteredError, MediaPlayer.Event.EndReached ->
+                                mainHandler.post { onStreamError(id, next.engine) }
+                        }
+                    }
+                    val media = Media(vlc, Uri.parse(url))
+                    try { mp.media = media } finally { media.release() }
+                    mp.volume = if (muted) 0 else volume
+                    surface?.let { updateSurfaceSize(it.width, it.height) }
+                    mp.play()
+                    engineName = "libVLC"
+                }
+                Logic.LiveEngine.EXO -> {
+                    releaseVlc()
+                    val p = ensureExo()
+                    p.volume = if (muted) 0f else volume / 100f
+                    p.setMediaItem(MediaItem.Builder().setUri(url).setMediaId(id.toString()).build())
+                    p.prepare(); p.play()
+                }
+            }
+        } catch (t: Exception) {
+            Log.w("SreebLive", "engine startup failed: ${t.javaClass.simpleName}")
+            mainHandler.post { onStreamError(id, next.engine) }
+        }
+    }
+
+    private fun reportReady(id: Long, engine: Logic.LiveEngine) {
+        if (id != generation || !isPlaying || attempt?.engine != engine || ready) return
+        ready = true
+        cancelTimeout()
+        val channel = preview ?: return
+        activeUrls.getOrNull(attempt?.urlIndex ?: -1)?.let { url ->
+            onUrlWorked(Logic.normalizeLiveName(channel.name), url)
+        }
     }
 
     fun togglePause() {
         val ch = preview ?: return
-        if (paused) {
-            paused = false; isPlaying = true; onPlayStart()
-            try { vlcPlayer?.play() } catch (_: Throwable) { }
-            try { exo?.play() } catch (_: Throwable) { }
-            if (vlcPlayer == null && exo == null) play(ch)
+        if (!isPlaying) { play(ch); return }
+        paused = !paused
+        if (paused) cancelTimeout() else if (!ready) {
+            val current = attempt ?: return
+            val id = generation
+            timeout = Runnable { onStreamError(id, current.engine) }.also { mainHandler.postDelayed(it, 15_000) }
+        }
+        if (vlcActive) {
+            try { if (paused) vlcPlayer?.pause() else vlcPlayer?.play() } catch (_: Exception) { }
         } else {
-            paused = true
-            try { vlcPlayer?.pause() } catch (_: Throwable) { }
-            try { exo?.pause() } catch (_: Throwable) { }
+            if (paused) exo?.pause() else exo?.play()
         }
         showOverlay = true
-        Log.i("SreebLive", "togglePause paused=$paused ${ch.name}")
     }
 
     fun applyVolume(v: Int) {
@@ -253,38 +278,25 @@ class LiveController(private val ctx: Context) {
 
     fun toggleMute() {
         muted = !muted
-        applyVolume(volume)
-        Log.i("SreebLive", "muted=$muted")
+        try { vlcPlayer?.volume = if (muted) 0 else volume } catch (_: Exception) { }
+        try { exo?.volume = if (muted) 0f else volume / 100f } catch (_: Exception) { }
+        showOverlay = true
     }
 
-    private fun onStreamError(engine: String) {
-        if (!isPlaying) return
-        val ch = preview ?: return
-        Log.w("SreebLive", "$engine error on ${ch.name} urlIdx=$urlIdx")
-        val urls = activeUrls.ifEmpty { ch.urls }
-        when {
-            urlIdx + 1 < urls.size -> {
-                onErrorMessage("Stream failed — trying alternate feed")
-                play(ch, urlIdx + 1)
-            }
-            engine == "vlc" -> {
-                // Fanous: ExoPlayer stays as the fallback path.
-                onErrorMessage("Trying alternate player…")
-                releaseVlc()
-                val p = ensureExo()
-                val url = urls.firstOrNull() ?: run {
-                    isPlaying = false
-                    return
-                }
-                p.volume = if (muted) 0f else volume / 100f
-                p.setMediaItem(MediaItem.fromUri(url)); p.prepare(); p.play()
-            }
-            else -> {
-                // v1.11 fail -> next channel automatically (screen
-                // bounds the cycle: every channel failed = stop).
-                onErrorMessage("${ch.name} unavailable — moving to next channel")
-                onChannelFailed(ch)
-            }
+    private fun onStreamError(id: Long, engine: Logic.LiveEngine) {
+        val current = attempt ?: return
+        if (!isPlaying || id != generation || current.engine != engine) return
+        val channel = preview ?: return
+        val next = Logic.nextLiveAttempt(current, activeUrls.size)
+        Log.w("SreebLive", "failed ${channel.name} attempt=$current next=$next")
+        if (paused) {
+            stop()
+        } else if (next != null) {
+            onErrorMessage(if (next.engine != engine) "Trying alternate player…" else "Trying alternate feed…")
+            startAttempt(next)
+        } else {
+            stop()
+            onChannelFailed(channel)
         }
     }
 
@@ -315,7 +327,7 @@ class LiveController(private val ctx: Context) {
 
     private fun releaseVlc() {
         vlcActive = false
-        try { vlcPlayer?.stop() } catch (_: Throwable) { }
+        try { vlcPlayer?.setEventListener(null); vlcPlayer?.stop() } catch (_: Throwable) { }
         detachSurface()
         try { vlcPlayer?.release() } catch (_: Throwable) { }
         try { vlc?.release() } catch (_: Throwable) { }
@@ -327,6 +339,10 @@ class LiveController(private val ctx: Context) {
      *  preview is muted; double audio is the failure to avoid).
      *  Returning to Live, OK on the channel resumes it. */
     fun stop() {
+        ++generation
+        cancelTimeout()
+        attempt = null
+        ready = false
         isPlaying = false
         try { vlcPlayer?.stop() } catch (_: Throwable) { }
         try { exo?.stop() } catch (_: Throwable) { }
@@ -335,7 +351,7 @@ class LiveController(private val ctx: Context) {
     }
 
     fun release() {
-        isPlaying = false
+        stop()
         releaseVlc()
         try { exo?.release() } catch (_: Throwable) { }
         exo = null
@@ -374,7 +390,7 @@ fun LiveSurface(controller: LiveController) {
                             controller.updateSurfaceSize(width, height)
                         }
                         override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
-                            controller.detachSurface()
+                            controller.detachSurface(this@apply)
                         }
                     })
                     if (holder.surface.isValid) controller.attachSurface(this)
@@ -383,7 +399,7 @@ fun LiveSurface(controller: LiveController) {
             update = { view ->
                 if (view.holder.surface.isValid) controller.attachSurface(view)
             },
-            onRelease = { controller.detachSurface() },
+            onRelease = { view -> controller.detachSurface(view) },
         )
     } else {
         AndroidView(
@@ -397,6 +413,7 @@ fun LiveSurface(controller: LiveController) {
                 }
             },
             update = { it.player = controller.exoPlayer },
+            onRelease = { it.player = null },
         )
     }
 }
@@ -574,7 +591,7 @@ fun LiveScreen(
                 val next = list[nextIdx]
                 controller.focusedChannel = next
                 controller.showOverlay = true
-                controller.play(next)
+                controller.play(next, afterFailure = true)
             }
         }
         KeyBus.liveHandler = { code ->
@@ -788,6 +805,7 @@ fun LiveFullscreen(
     controller: LiveController,
     onChannels: () -> Unit = {},
     onToggleFavorite: () -> Unit = {},
+    favoriteRevision: Int = 0,
 ) {
     LaunchedEffect(controller.maximized, controller.preview,
         controller.showOverlay, controller.paused) {
@@ -831,7 +849,9 @@ fun LiveFullscreen(
                         Logic.normalizeLiveName(it.name) == target }
                     channels.getOrNull(Logic.zapStep(channels.size, cur, 1))
                 }
-                val isFav = Logic.normalizeLiveName(ch.name) in prefs.favLive
+                val isFav = remember(ch.name, favoriteRevision) {
+                    Logic.normalizeLiveName(ch.name) in prefs.favLive
+                }
                 Column(
                     Modifier.align(Alignment.BottomStart).fillMaxWidth().zIndex(10f)
                         .background(Brush.verticalGradient(
@@ -866,7 +886,7 @@ fun LiveFullscreen(
                             modifier = pill("live-prev")) {
                             controller.zap(-1, channels) }
                         FanousButton(
-                            if (controller.paused) "▶ Play" else "❚❚ Pause",
+                            if (controller.paused || !controller.isPlaying) "▶ Play" else "❚❚ Pause",
                             primary = true, compact = true,
                             focusName = "live-pause",
                             modifier = pill("live-pause")) {
@@ -931,7 +951,6 @@ private fun LiveRow(
                         Log.i("SreebNav", "focus=$focusName")
                 }
             }
-            .focusable()
             .clickable(interactionSource = remember { MutableInteractionSource() },
                 indication = null) { onClick() }
             .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -975,7 +994,6 @@ private fun LiveChannelRow(
                         Log.i("SreebNav", "focus=$focusName")
                 }
             }
-            .focusable()
             .clickable(interactionSource = remember { MutableInteractionSource() },
                 indication = null) { onClick() }
             .padding(horizontal = 12.dp, vertical = 8.dp),

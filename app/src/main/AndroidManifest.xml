@@ -13,7 +13,8 @@
         android:banner="@drawable/banner"
         android:theme="@style/Theme.SreebNews"
         android:usesCleartextTraffic="true"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:hardwareAccelerated="true">
         <activity
             android:name=".MainActivity"

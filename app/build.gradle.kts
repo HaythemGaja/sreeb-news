@@ -3,6 +3,12 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val requestedKeystore = providers.environmentVariable("SREEB_KEYSTORE").orNull
+val pinnedKeystore = requestedKeystore?.let { file(it) }
+    ?: file("/home/hatch/workspace/.keystores/sreebnews-debug.keystore").takeIf { it.isFile }
+require(pinnedKeystore == null || pinnedKeystore.isFile) { "SREEB_KEYSTORE does not point to a file" }
+val targetAbis = providers.gradleProperty("sreebAbis").orElse("armeabi-v7a,arm64-v8a")
+
 android {
     namespace = "com.mizan.sreebnews"
     compileSdk = 34
@@ -11,16 +17,16 @@ android {
         applicationId = "com.mizan.sreebnews"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "1.20"
+        versionCode = 23
+        versionName = "1.22"
         ndk {
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+            abiFilters += targetAbis.get().split(',').map(String::trim)
         }
     }
 
     signingConfigs {
-        create("pinnedDebug") {
-            storeFile = file("/home/hatch/workspace/.keystores/sreebnews-debug.keystore")
+        if (pinnedKeystore != null) create("pinnedDebug") {
+            storeFile = pinnedKeystore
             storePassword = "android"
             keyAlias = "sreebnews"
             keyPassword = "android"
@@ -29,11 +35,11 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("pinnedDebug")
+            if (pinnedKeystore != null) signingConfig = signingConfigs.getByName("pinnedDebug")
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("pinnedDebug")
+            if (pinnedKeystore != null) signingConfig = signingConfigs.getByName("pinnedDebug")
         }
     }
 
@@ -69,11 +75,10 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
-    // Fanous TV live engine: libVLC 3.6.5 (same version as fanous .141;
-    // 3.7.8 needs compileSdk 36). Flat-file AAR vendored from the Fanous
-    // gradle cache — offline cache has no videolan metadata descriptors.
-    // abiFilters above keep only armeabi-v7a + arm64-v8a native libs.
-    implementation(files("libs/libvlc-all-3.6.5.aar"))
+    // Keep the cached AAR usable for offline builds; clean checkouts resolve the same version.
+    val localVlc = file("libs/libvlc-all-3.6.5.aar")
+    if (localVlc.isFile) implementation(files(localVlc))
+    else implementation("org.videolan.android:libvlc-all:3.6.5")
     // Flat-file JUnit: offline cache lacks junit metadata descriptors.
     testImplementation(files("libs/junit-4.13.2.jar", "libs/hamcrest-core-1.3.jar"))
 }

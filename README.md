@@ -24,3 +24,23 @@ export _JAVA_OPTIONS="-Djava.net.preferIPv4Stack=true"
 ```
 JUnit is flat-file in `app/libs/` (offline cache lacks its metadata).
 16 unit tests in `app/src/test/.../LogicTest.kt`.
+
+## Building from a clean checkout
+
+With JDK 17, SDK Platform 34, and Build Tools 34.0.0, set `ANDROID_HOME` and run
+`bash gradlew :app:testDebugUnitTest :app:assembleDebug`. A clean checkout
+resolves libVLC 3.6.5 from Maven Central. The offline AAR still works if present.
+Set `SREEB_KEYSTORE` to the original signer for in-place upgrades. Without it
+or the original local keystore, the debug build uses a fresh debug signer and
+cannot update the original installation. For emulator builds use
+`-PsreebAbis=x86_64` (or `x86` for a 32-bit TV image).
+
+## Home player check
+
+Use one clip known to allow embedding. Verify Home plays past 0:00, the CC and
+speed controls still work, and going fullscreen then pressing Back preserves the
+position to the nearest second. Background during startup and verify it doesn't
+run through clips. A clip-specific embed error can advance; a player setup,
+autoplay, or startup failure stays on the current clip with an OK-to-retry note.
+For a playback failure, `adb logcat -d -s SreebPlayer SreebPerf` reports the player
+bootstrap stage, YouTube code, and app timing checkpoints.

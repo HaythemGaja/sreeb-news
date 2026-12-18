@@ -10,6 +10,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.util.Log
@@ -32,6 +33,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.doOnLayout
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
 
 /**
@@ -62,9 +65,6 @@ import kotlinx.coroutines.delay
  *  5. WebView settings completed: mixed-content allowed, wide viewport,
  *     images on, cache on, onResume + focus + keep-screen-on.
  */
-private fun safeYtId(id: String): String =
-    id.filter { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }
-
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun NewscastScreen(
@@ -85,28 +85,25 @@ fun NewscastScreen(
     var paused by remember { mutableStateOf(false) }
     var showOverlay by remember { mutableStateOf(true) }
     var durationSec by remember { mutableDoubleStateOf(0.0) }
-    var clipStartMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var activePlayMs by remember { mutableLongStateOf((startSeconds * 1000).toLong().coerceAtLeast(0L)) }
-    var segmentStartMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var seekVersion by remember { mutableIntStateOf(0) }
+    var watchedSeconds by remember { mutableDoubleStateOf(0.0) }
     val webRef = remember { mutableStateOf<WebView?>(null) }
     val loadedIdRef = remember { mutableStateOf<String?>(null) }
     val clip = queue.getOrNull(index)
     val variant = prefs.playerVariant
     val guard = remember { Logic.FailTracker() }
     var stopped by remember { mutableStateOf(false) }
+    var played by remember { mutableStateOf(false) }
+    var stopMessage by remember { mutableStateOf("") }
     var positionSec by remember { mutableDoubleStateOf(startSeconds) }
     var skippedNote by remember { mutableStateOf("") }
     var longPressFired by remember { mutableStateOf(false) }
     var diagTick by remember { mutableIntStateOf(0) }
 
-    fun elapsedSec() = (System.currentTimeMillis() - clipStartMs) / 1000
-
     fun advance(finished: Boolean, markWatched: Boolean = true) {
         val c = queue.getOrNull(index) ?: return
         // Errored clips are never marked watched (v1.3 Player A race
         // marked all 60 watched without playing any of them).
-        if (markWatched) onWatched(c, elapsedSec(), finished)
+        if (markWatched && played) onWatched(c, watchedSeconds.toLong(), finished)
         // v1.7 CONTINUOUS: never an end-of-queue stop. Near the end
         // the parent refills (fresh clips, then oldest-watched
         // recycle); if refill appends nothing, wrap to the start.
@@ -119,17 +116,13 @@ fun NewscastScreen(
         onIndexChange(index)
         paused = false; showOverlay = true; skippedNote = ""
         positionSec = 0.0
-        durationSec = 0.0
-        val now = System.currentTimeMillis()
-        clipStartMs = now; activePlayMs = 0L; segmentStartMs = now
+        durationSec = 0.0; played = false
+        watchedSeconds = 0.0
     }
 
     fun seekBy(deltaSec: Double) {
         val target = Logic.seekTarget(positionSec, durationSec, deltaSec)
         positionSec = target
-        activePlayMs = (target * 1000).toLong().coerceAtLeast(0L)
-        segmentStartMs = System.currentTimeMillis()
-        seekVersion++
         webRef.value?.evaluateJavascript(
             "if(window.player&&player.seekTo)player.seekTo($target,true);", null)
         showOverlay = true
@@ -143,8 +136,7 @@ fun NewscastScreen(
         onIndexChange(index)
         paused = false; showOverlay = true
         positionSec = 0.0; durationSec = 0.0
-        val now = System.currentTimeMillis()
-        clipStartMs = now; activePlayMs = 0L; segmentStartMs = now
+        watchedSeconds = 0.0
     }
 
     fun onPlayerError(code: Int) {
@@ -152,6 +144,12 @@ fun NewscastScreen(
         // v1.11: fail -> next automatically. Never marked watched.
         // Bound: stops only when every distinct queue clip has failed
         // since the last successful play (FailTracker).
+        val reason = if (code == -1) MiniFailure.START else MiniFailure.fromYouTubeCode(code)
+        if (!reason.skippable) {
+            stopped = true; showOverlay = true; stopMessage = reason.message
+            Log.w("SreebPlayer", "fullscreen failure=$reason code=$code")
+            return
+        }
         val nextIdx = guard.nextAfterFailure(
             queue.map { it.videoId }, index, c?.videoId ?: "", code)
         Log.w("SreebPlayer",
@@ -159,7 +157,7 @@ fun NewscastScreen(
                 "index=$index failed=${guard.failedCount} next=$nextIdx")
         diagTick++
         if (nextIdx < 0) {
-            stopped = true; showOverlay = true
+            stopped = true; showOverlay = true; stopMessage = MiniFailure.EMPTY_QUEUE.message
             Log.w("SreebPlayer", "all ${queue.size} clips failed, stopping")
         } else {
             skippedNote = "Skipped a clip that would not play"
@@ -172,26 +170,23 @@ fun NewscastScreen(
         onIndexChange(index)
         paused = false; showOverlay = true; skippedNote = ""
         positionSec = 0.0
-        durationSec = 0.0
-        val now = System.currentTimeMillis()
-        clipStartMs = now; activePlayMs = 0L; segmentStartMs = now
+        durationSec = 0.0; played = false
+        watchedSeconds = 0.0
     }
 
     // Bridge callbacks always act on the current clip.
     val advanceState by rememberUpdatedState(::advance)
     val errorState by rememberUpdatedState(::onPlayerError)
+    val currentVideoId by rememberUpdatedState(clip?.videoId?.let(::safeYtId))
+    val playingInForeground by rememberUpdatedState(appActive && !paused && !stopped)
 
-    DisposableEffect(Unit) {
-        val activity = ctx as? android.app.Activity
-        activity?.window?.addFlags(
-            android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        Log.i("SreebNav", "focus=newscast")
-        KeyBus.handler = { code ->
+    val handleRemote by rememberUpdatedState { code: Int ->
+        if (stopped && code != KeyEvent.KEYCODE_BACK) true else {
             val repeat = KeyBus.repeatCount
             when (code) {
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     when {
-                        stopped -> { stopped = false; guard.reset(); advance(false, markWatched = false) }
+                        stopped -> Unit // Back returns to the Home-stage retry control.
                         repeat == 0 -> { longPressFired = false; seekBy(10.0) }
                         repeat >= 6 && !longPressFired -> {
                             longPressFired = true; advance(false) // long press = next clip
@@ -227,11 +222,19 @@ fun NewscastScreen(
                     }
                     true
                 }
-                // Back shrinks to the mini player (keeps playing, sound on).
+                // Back returns to the integrated Home stage at this position.
                 KeyEvent.KEYCODE_BACK -> { onExit(index, positionSec); true }
                 else -> false
             }
         }
+    }
+
+    DisposableEffect(Unit) {
+        val activity = ctx as? android.app.Activity
+        activity?.window?.addFlags(
+            android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Log.i("SreebNav", "focus=newscast")
+        KeyBus.handler = { handleRemote(it) }
         onDispose {
             KeyBus.handler = null
             activity?.window?.clearFlags(
@@ -239,17 +242,11 @@ fun NewscastScreen(
         }
     }
 
-    LaunchedEffect(appActive) {
+    LaunchedEffect(webRef.value, appActive, paused, stopped) {
         val w = webRef.value ?: return@LaunchedEffect
-        if (!appActive) {
-            w.evaluateJavascript("if(window.player&&player.pauseVideo)player.pauseVideo();", null)
-            w.onPause()
-        } else {
-            w.onResume()
-            if (!paused) {
-                w.evaluateJavascript("if(window.player&&player.playVideo)player.playVideo();", null)
-            }
-        }
+        if (appActive) w.onResume()
+        w.evaluateJavascript("if(window.setLegacyPlayback)setLegacyPlayback(${appActive && !paused && !stopped});", null)
+        if (!appActive) w.onPause()
     }
 
     LaunchedEffect(index, showOverlay, paused) {
@@ -257,31 +254,19 @@ fun NewscastScreen(
         // was what he saw; ours had already auto-hidden).
         if (showOverlay && !paused) { delay(8000); showOverlay = false }
     }
-    LaunchedEffect(index, paused) {
-        if (paused) {
-            activePlayMs += (System.currentTimeMillis() - segmentStartMs).coerceAtLeast(0L)
-        } else {
-            segmentStartMs = System.currentTimeMillis()
+    // Some WebViews miss ENDED. Only use actual player position as the fallback;
+    // wall-clock time counts buffering/background time and can skip an unwatched clip.
+    val atEnd = played && durationSec > 5.0 && positionSec >= durationSec - 0.35
+    LaunchedEffect(index, atEnd, paused, appActive, stopped) {
+        if (atEnd && appActive && !paused && !stopped) {
+            delay(1800)
+            advance(true)
         }
     }
-    // Backup ended-timer from the player's own duration (feeds carry none;
-    // some TV WebViews drop the ENDED state). Tracks active (unpaused) time.
-    LaunchedEffect(index, durationSec, paused, seekVersion) {
-        if (durationSec > 5 && !paused) {
-            val elapsed = activePlayMs + (System.currentTimeMillis() - segmentStartMs).coerceAtLeast(0L)
-            val waitMs = ((durationSec + 4) * 1000).toLong() - elapsed
-            if (waitMs > 0) delay(waitMs)
-            if (!paused) advance(true)
-        }
-    }
-    LaunchedEffect(index, paused, stopped) {
-        if (!paused && !stopped) {
-            delay(90_000)
-            if (durationSec == 0.0 && !paused && !stopped) {
-                Log.w("SreebPlayer", "dead clip timeout videoId=" +
-                    "${queue.getOrNull(index)?.videoId} variant=$variant")
-                onPlayerError(-1)
-            }
+    LaunchedEffect(index, appActive, paused, stopped, played) {
+        if (appActive && !paused && !stopped && !played) {
+            delay(30_000)
+            onPlayerError(-1)
         }
     }
 
@@ -292,7 +277,7 @@ fun NewscastScreen(
         if (id == loadedIdRef.value) return@LaunchedEffect
         loadedIdRef.value = id
         w.evaluateJavascript(
-            "if(window.player&&player.loadVideoById){player.loadVideoById('$id');}" +
+            "if(window.ready&&player.loadVideoById){player.loadVideoById('$id');}" +
                 "else{window.pendingId='$id';}", null)
     }
 
@@ -320,28 +305,26 @@ fun NewscastScreen(
                         settings.domStorageEnabled = true
                         settings.mediaPlaybackRequiresUserGesture = false
                         settings.loadsImagesAutomatically = true
-                        settings.mixedContentMode =
-                            WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
                         settings.setSupportZoom(false)
                         settings.cacheMode = WebSettings.LOAD_DEFAULT
                         webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(
-                                view: WebView?, url: String?,
-                            ) {
-                                view?.evaluateJavascript(
-                                    "if(window.player&&player.playVideo)" +
-                                        "player.playVideo();", null)
-                            }
+                            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                                request.isForMainFrame
                         }
                         webChromeClient = FullscreenChromeClient(this)
                         addJavascriptInterface(object {
                             @JavascriptInterface
-                            fun onEnded() {
-                                Log.i("SreebPlayer", "ended index=$index")
-                                post { advanceState(true, true) }
-                            }
+                            fun onEnded(videoId: String) { post {
+                                if (playingInForeground && played && videoId == currentVideoId) {
+                                    Log.i("SreebPlayer", "fullscreen ended index=$index")
+                                    advanceState(true, true)
+                                }
+                            } }
                             @JavascriptInterface
                             fun onError(code: Int) { post { errorState(code) } }
                             @JavascriptInterface
@@ -350,6 +333,7 @@ fun NewscastScreen(
                                     "variant=$variant index=$index")
                                 post {
                                     guard.onState(state)
+                                    if (state == 1) played = true
                                     diagTick++
                                 }
                             }
@@ -360,8 +344,13 @@ fun NewscastScreen(
                             @JavascriptInterface
                             fun onPosition(pos: Double, dur: Double) {
                                 post {
-                                    if (pos >= 0) positionSec = pos
-                                    if (dur > 0) durationSec = dur
+                                    if (pos.isFinite() && pos >= 0) {
+                                        val elapsed = pos - positionSec
+                                        if (playingInForeground && played && elapsed in 0.01..3.0)
+                                            watchedSeconds += elapsed
+                                        positionSec = pos
+                                    }
+                                    if (dur.isFinite() && dur > 0) durationSec = dur
                                 }
                             }
                         }, "Android")
@@ -370,7 +359,8 @@ fun NewscastScreen(
                         else "https://www.youtube-nocookie.com"
                         loadedIdRef.value = safeYtId(clip.videoId)
                         loadDataWithBaseURL(
-                            host, embedHtml(clip.videoId, host, muted = true, unmuteOnPlay = true, startSeconds = if (index == startIndex) startSeconds else 0.0),
+                            YOUTUBE_APP_ORIGIN, embedHtml(clip.videoId, host, muted = true, unmuteOnPlay = true, startSeconds = if (index == startIndex) startSeconds else 0.0,
+                                initiallyActive = appActive && !paused && !stopped),
                             "text/html", "utf-8", null)
                         onResume()
                         requestFocus()
@@ -441,16 +431,12 @@ fun NewscastScreen(
                             fontSize = 13.sp)
                     }
                     if (stopped) Text(
-                        "Every clip in this queue failed to play (player error " +
-                            "${guard.lastErrorCode}, Player " +
-                            "${if (variant == 0) "A" else "B"}). " +
-                            "Right = try next clip · Back = mini player. " +
-                            "Settings → Newscast player switches player.",
+                        "$stopMessage. Back returns to the Home player.",
                         color = Noir.GoldLight, fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(top = 8.dp))
                     Text("Left/Right seek 10s · hold = prev/next clip · OK pause · " +
-                        "Back = mini player · Player ${if (variant == 0) "A" else "B"}" +
+                        "Back = Home player · Player ${if (variant == 0) "A" else "B"}" +
                         " · state ${guard.lastState} · err " +
                         "${guard.lastErrorCode} · events ${guard.stateChanges}",
                         color = Noir.Muted, fontSize = 13.sp,
@@ -502,471 +488,150 @@ private class FullscreenChromeClient(
         Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
 }
 
-fun embedHtml(videoId: String, host: String, muted: Boolean = false, startSeconds: Double = 0.0, unmuteOnPlay: Boolean = false, ccEnabled: Boolean = false): String {
-    val safeId = safeYtId(videoId)
-    return """
-<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="preconnect" href="https://www.youtube.com">
-<link rel="preconnect" href="https://www.youtube-nocookie.com">
-<link rel="preconnect" href="https://i.ytimg.com">
-<link rel="preconnect" href="https://s.ytimg.com">
-<style>html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}
-#p{position:absolute;top:0;left:0;width:100%;height:100%}
-iframe{width:100%;height:100%;border:0}</style>
-<script src="https://www.youtube.com/iframe_api"></script></head>
-<body><div id="p"></div><script>
-var player; window.wantSound=${if (unmuteOnPlay) 1 else 0}; window.wantCc=${if (ccEnabled) 1 else 0};
-function onYouTubeIframeAPIReady(){
-  player = new YT.Player('p',{
-    host:'$host',
-    width:'100%', height:'100%',
-    videoId: window.pendingId || '$safeId',
-    playerVars:{autoplay:1,mute:${if (muted) 1 else 0},controls:0,rel:0,playsinline:1,fs:1,start:${startSeconds.toInt()},
-      cc_load_policy:${if (ccEnabled) 1 else 0},modestbranding:1,iv_load_policy:3},
-    events:{
-      onReady:function(e){ ${if (muted) "e.target.mute();" else "e.target.unMute();e.target.setVolume(100);"} var cur=e.target.getVideoData?e.target.getVideoData().video_id:''; if(window.pendingId && window.pendingId!==cur){ e.target.loadVideoById(window.pendingId); } else { e.target.playVideo(); }
-        setInterval(function(){ try{ Android.onDuration(player.getDuration()||0); if(Android.onPosition)Android.onPosition(player.getCurrentTime()||0,player.getDuration()||0); }catch(x){} },1000); },
-      onStateChange:function(e){ Android.onState(e.data); if(e.data===1){ if(window.wantSound){ try{player.unMute();player.setVolume(100);}catch(x){} } if(window.desiredRate){ try{player.setPlaybackRate(window.desiredRate);}catch(x){} } try{ if(window.wantCc){player.loadModule('captions');}else{player.unloadModule('captions');} }catch(x){} } if(e.data===0){ Android.onEnded(); } },
-      onError:function(e){ Android.onError(e.data); }
-    }});
-}
-</script></body></html>
-""".trimIndent()
-}
+private val homeTokens = AtomicInteger()
 
-/**
- * v1.6 Fanous-highlight hero preview: the current queue clip playing
- * MUTED in the hero card (official embed, Player B host by default).
- * Muted because autoplay-with-sound in a hero is unreliable and a
- * home screen must not blare; OK on the hero opens the full-screen
- * newscast with sound at this clip. Errors/ended advance the hero
- * rotation via [onAdvance] — never mark watched from a preview.
- */
+/** The active Concept 01 home-stage player. The former floating mini view isn't mounted. */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun HomePlayer(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
-                appActive: Boolean = true, queueSize: Int = 1,
-                muted: Boolean = false,
-                playbackRate: Float = 1f,
-                ccEnabled: Boolean = false,
-                seekRequest: Pair<Int, Double>? = null,
-                onPosition: (Double, Double) -> Unit = { _, _ -> },
-                onWatched: (Clip) -> Unit = {},
-                onAdvance: () -> Unit) {
-    val webRef = remember { mutableStateOf<WebView?>(null) }
-    val loadedIdRef = remember { mutableStateOf<String?>(null) }
-    val advanceState by rememberUpdatedState(onAdvance)
-    val watchedState by rememberUpdatedState(onWatched)
-    val positionState by rememberUpdatedState(onPosition)
-    val currentClip by rememberUpdatedState(clip)
-    val variant = prefs.playerVariant
-    // v1.11 fail -> next: advance on every preview error, bounded by
-    // queue size consecutive failures (whole queue failed = stop).
-    var heroFails by remember { mutableIntStateOf(0) }
-    val hasStartedState = remember { mutableStateOf(false) }
-    LaunchedEffect(appActive) {
-        val w = webRef.value ?: return@LaunchedEffect
-        if (!appActive) w.onPause() else w.onResume()
-    }
-    Box(modifier.background(Color.Black)) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { context ->
-                val container = FrameLayout(context)
-                val web = WebView(context).apply {
-                    webRef.value = this
-                    // Use window's default hardware rendering without forcing a second WebView layer.
-                    setBackgroundColor(AndroidColor.BLACK)
-                    isFocusable = false
-                    isFocusableInTouchMode = false
-                    descendantFocusability =
-                        ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    settings.loadsImagesAutomatically = true
-                    settings.mixedContentMode =
-                        WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
-                    settings.setSupportZoom(false)
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    webViewClient = WebViewClient()
-                    webChromeClient = FullscreenChromeClient(this)
-                    addJavascriptInterface(object {
-                        @JavascriptInterface
-                        fun onEnded() {
-                            post {
-                                watchedState(currentClip)
-                                advanceState()
-                            }
-                        }
-                        @JavascriptInterface
-                        fun onError(code: Int) {
-                            post {
-                                heroFails++
-                                val stop = heroFails >= queueSize.coerceAtLeast(1)
-                                Log.w("SreebPlayer",
-                                    "hero preview error code=$code " +
-                                        "variant=$variant fails=$heroFails stop=$stop")
-                                if (!stop) advanceState()
-                            }
-                        }
-                        @JavascriptInterface
-                        fun onState(state: Int) {
-                            Log.i("SreebPlayer",
-                                "hero state=$state variant=$variant")
-                            if (state == 1 || state == 3) {
-                                post {
-                                    hasStartedState.value = true
-                                    if (state == 1) heroFails = 0
-                                }
-                            }
-                        }
-                        @JavascriptInterface
-                        fun onDuration(d: Double) { }
-                        @JavascriptInterface
-                        fun onPosition(pos: Double, dur: Double) {
-                            post { positionState(pos, dur) }
-                        }
-                    }, "Android")
-                    val host = if (variant == 0)
-                        "https://www.youtube.com"
-                    else "https://www.youtube-nocookie.com"
-                    loadedIdRef.value = safeYtId(clip.videoId)
-                    loadDataWithBaseURL(host,
-                        embedHtml(clip.videoId, host, muted = muted, unmuteOnPlay = !muted, ccEnabled = ccEnabled),
-                        "text/html", "utf-8", null)
-                    onResume()
-                }
-                container.addView(web, FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT))
-                (web.webChromeClient as? FullscreenChromeClient)
-                    ?.container = container
-                Log.i("SreebPlayer", "hero preview start variant=$variant " +
-                    "videoId=${clip.videoId}")
-                container
-            },
-            onRelease = {
-                webRef.value?.evaluateJavascript("if(window.player&&player.stopVideo)player.stopVideo();", null)
-                webRef.value?.stopLoading(); webRef.value?.loadUrl("about:blank")
-                webRef.value?.destroy()
-                Log.i("SreebPlayer", "hero embed destroyed (single-player)")
-                webRef.value = null
-            },
-        )
-    }
-    LaunchedEffect(clip.videoId) {
-        val w = webRef.value ?: return@LaunchedEffect
-        val id = safeYtId(clip.videoId)
-        if (id == loadedIdRef.value) return@LaunchedEffect
-        loadedIdRef.value = id
-        val muteCmd = if (muted) "player.mute();" else "player.unMute();player.setVolume(100);"
-        w.evaluateJavascript(
-            "if(window.player&&player.loadVideoById){" +
-                muteCmd + "player.loadVideoById('$id');}" +
-                "else{window.pendingId='$id';}", null)
-    }
-    // Sync closed captions (CC) show/hide into the YouTube iframe player.
-    LaunchedEffect(ccEnabled, clip.videoId) {
-        val w = webRef.value ?: return@LaunchedEffect
-        val flag = if (ccEnabled) 1 else 0
-        val ccCmd = if (ccEnabled) "player.loadModule('captions');" else "player.unloadModule('captions');"
-        w.evaluateJavascript(
-            "window.wantCc=$flag;if(window.player){try{$ccCmd}catch(x){}}",
-            null,
-        )
-    }
-    // Sync playback speed into the YouTube iframe player.
-    LaunchedEffect(playbackRate, clip.videoId) {
-        val w = webRef.value ?: return@LaunchedEffect
-        w.evaluateJavascript(
-            "window.desiredRate=$playbackRate;if(window.player&&player.setPlaybackRate){try{player.setPlaybackRate($playbackRate);}catch(x){}}",
-            null,
-        )
-    }
-    // Seek request from the interactive progress bar.
-    LaunchedEffect(seekRequest) {
-        val req = seekRequest ?: return@LaunchedEffect
-        val w = webRef.value ?: return@LaunchedEffect
-        val target = req.second.coerceAtLeast(0.0)
-        w.evaluateJavascript(
-            "if(window.player&&player.seekTo){try{player.seekTo($target,true);}catch(x){}}",
-            null,
-        )
-    }
-    // If a clip fails to start playing/buffering within 12s, move to the next clip.
-    LaunchedEffect(clip.videoId) {
-        hasStartedState.value = false
-        delay(12_000)
-        if (!hasStartedState.value && appActive) {
-            heroFails++
-            val stop = heroFails >= queueSize.coerceAtLeast(1)
-            Log.w("SreebPlayer",
-                "hero stall timeout videoId=${clip.videoId} fails=$heroFails stop=$stop")
-            if (!stop) advanceState()
-        }
-    }
-    // Continuous hero: advance on ENDED (bridge) — but a very long
-    // clip must not pin the highlight forever; cap preview at 240s.
-    LaunchedEffect(clip.videoId) {
-        delay(240_000)
-        Log.i("SreebPlayer", "hero preview cap advance " +
-            "videoId=${clip.videoId}")
-        advanceState()
-    }
-}
-
-/**
- * v1.11 mini player: current clip WITH SOUND in a corner card,
- * auto-plays next continuously (same category queue), browsing
- * Home/Live/Settings does not stop it. MENU toggles control focus:
- * Left/Right seek 10s (hold = prev/next), OK pause, Up expand
- * full-screen, Back release controls, Down close mini. Clicking the
- * card expands. One-audio rule is enforced by the parent (starting
- * live pauses mini; starting mini stops live; hero preview muted).
- */
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-fun MiniPlayer(
-    queue: List<Clip>, index: Int, prefs: UserPrefs, category: String,
+fun HomePlayer(
+    clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
     appActive: Boolean = true, startSeconds: Double = 0.0,
-    controlsActive: Boolean,
-    onIndexChange: (Int) -> Unit,
-    onExpand: (Int, Double) -> Unit,
-    onClose: () -> Unit,
-    onWatched: (Clip, Long, Boolean) -> Unit,
-    onNeedMore: () -> Boolean,
-    modifier: Modifier = Modifier,
+    playbackRate: Float = 1f, ccEnabled: Boolean = false,
+    seekRequest: Pair<Int, Double>? = null,
+    retry: Int = 0,
+    onPosition: (Double, Double) -> Unit = { _, _ -> },
+    onWatched: (Clip) -> Unit = {},
+    onStatus: (String, Boolean) -> Unit,
+    onAdvance: (Boolean) -> Boolean,
 ) {
-    val clip = queue.getOrNull(index) ?: return
-    var paused by remember { mutableStateOf(false) }
-    var positionSec by remember { mutableDoubleStateOf(startSeconds) }
-    var durationSec by remember { mutableDoubleStateOf(0.0) }
-    var skippedNote by remember { mutableStateOf("") }
-    var longPressFired by remember { mutableStateOf(false) }
-    val webRef = remember { mutableStateOf<WebView?>(null) }
-    val loadedIdRef = remember { mutableStateOf<String?>(null) }
-    val guard = remember { Logic.FailTracker() }
-    val variant = prefs.playerVariant
-    var clipStartMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var miniPlaying by remember { mutableStateOf(false) }
-    var lastPosLogSec by remember { mutableDoubleStateOf(-1.0) }
+    val token = remember(clip.videoId, prefs.playerVariant, retry) { homeTokens.incrementAndGet() }
+    var web by remember { mutableStateOf<WebView?>(null) }
+    var apiLoaded by remember(token) { mutableStateOf(false) }
+    var ready by remember(token) { mutableStateOf(false) }
+    var played by remember(token) { mutableStateOf(false) }
+    var terminal by remember(token) { mutableStateOf(false) }
+    val foreground by rememberUpdatedState(appActive)
+    val rate by rememberUpdatedState(if (playbackRate.isFinite() && playbackRate > 0f) playbackRate else 1f)
+    val captions by rememberUpdatedState(ccEnabled)
+    val reportStatus by rememberUpdatedState(onStatus)
+    val advance by rememberUpdatedState(onAdvance)
+    val watched by rememberUpdatedState(onWatched)
+    val progress by rememberUpdatedState(onPosition)
 
-    fun jumpTo(nextIdx: Int) {
-        if (nextIdx < 0 || queue.isEmpty()) return
-        onIndexChange(nextIdx)
-        paused = false; positionSec = 0.0; durationSec = 0.0; miniPlaying = false
-        clipStartMs = System.currentTimeMillis()
+    fun fail(reason: MiniFailure, code: Int = 0) {
+        if (terminal) return
+        terminal = true
+        web?.evaluateJavascript("if(window.setNativePlayback)setNativePlayback($token,false);", null)
+        Log.w("SreebPlayer", "home failure=$reason code=$code id=${clip.videoId} api=$apiLoaded ready=$ready")
+        if (foreground && reason.skippable && advance(true)) return
+        reportStatus(reason.message + " · OK to retry", true)
     }
-    fun advance(finished: Boolean, markWatched: Boolean = true) {
-        val c = queue.getOrNull(index) ?: return
-        if (markWatched) onWatched(c,
-            (System.currentTimeMillis() - clipStartMs) / 1000, finished)
-        if (index + 2 >= queue.size) onNeedMore()
-        skippedNote = ""
-        jumpTo(if (index + 1 < queue.size) index + 1 else 0)
-    }
-    fun seekBy(delta: Double) {
-        val target = Logic.seekTarget(positionSec, durationSec, delta)
-        positionSec = target
-        webRef.value?.evaluateJavascript(
-            "if(window.player&&player.seekTo)player.seekTo($target,true);", null)
-    }
-    fun onError(code: Int) {
-        val nextIdx = guard.nextAfterFailure(queue.map { it.videoId },
-            index, clip.videoId, code)
-        Log.w("SreebPlayer", "mini error code=$code videoId=${clip.videoId} next=$nextIdx")
-        if (nextIdx < 0) { skippedNote = "No playable clips — closing mini"; onClose() }
-        else { skippedNote = "Skipped a clip that would not play"; jumpTo(nextIdx) }
-    }
-    val advanceState by rememberUpdatedState(::advance)
-    val errorState by rememberUpdatedState(::onError)
-
-    DisposableEffect(controlsActive) {
-        if (controlsActive) {
-            Log.i("SreebNav", "focus=mini-controls")
-            KeyBus.miniHandler = { code ->
-                val repeat = KeyBus.repeatCount
-                when (code) {
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        if (repeat == 0) { longPressFired = false; seekBy(10.0) }
-                        else if (repeat >= 6 && !longPressFired) {
-                            longPressFired = true; advance(false)
-                        }; true
+    val eventHandler by rememberUpdatedState { eventToken: Int, event: String, value: Int ->
+        if (web?.tag == eventToken && eventToken == token && !terminal) {
+            Log.i("SreebPlayer", "home event=$event value=$value token=$token id=${clip.videoId}")
+            when (event) {
+                "api" -> apiLoaded = true
+                "ready" -> {
+                    ready = true
+                    web?.evaluateJavascript("setPlayerOptions($token,$rate,${if (captions) 1 else 0});" +
+                        "setNativePlayback($token,$foreground);", null)
+                }
+                "api-error" -> fail(MiniFailure.API)
+                "viewport" -> fail(MiniFailure.VIEWPORT)
+                "blocked" -> if (foreground) fail(MiniFailure.AUTOPLAY)
+                "error" -> fail(MiniFailure.fromYouTubeCode(value), value)
+                "state" -> when (value) {
+                    1 -> { played = true; reportStatus("", false) }
+                    3 -> if (!played) reportStatus("Buffering…", false)
+                    0 -> if (played && foreground) {
+                        watched(clip)
+                        // End is different from a clip error: restart a one-item queue.
+                        terminal = true
+                        advance(false)
                     }
-                    KeyEvent.KEYCODE_DPAD_LEFT -> {
-                        if (repeat == 0) { longPressFired = false; seekBy(-10.0) }
-                        else if (repeat >= 6 && !longPressFired) {
-                            longPressFired = true
-                            jumpTo(Logic.zapStep(queue.size, index, -1).coerceAtLeast(0))
-                        }; true
-                    }
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                        if (repeat == 0) {
-                            paused = !paused
-                            webRef.value?.evaluateJavascript(
-                                if (paused) "if(window.player&&player.pauseVideo)player.pauseVideo()"
-                                else "if(window.player&&player.playVideo)player.playVideo()", null)
-                        }; true
-                    }
-                    KeyEvent.KEYCODE_DPAD_UP -> { onExpand(index, positionSec); true }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> { onClose(); true }
-                    KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
-                        KeyBus.miniControlsOff?.invoke(); true
-                    }
-                    else -> false
                 }
             }
         }
-        onDispose { if (controlsActive) KeyBus.miniHandler = null }
     }
-    LaunchedEffect(appActive) {
-        val w = webRef.value ?: return@LaunchedEffect
-        if (!appActive) {
-            w.evaluateJavascript("if(window.player&&player.pauseVideo)player.pauseVideo();", null)
-            w.onPause()
-        } else {
-            w.onResume()
-            if (!paused) w.evaluateJavascript(
-                "if(window.player&&player.playVideo)player.playVideo();", null)
+    val progressHandler by rememberUpdatedState { eventToken: Int, pos: Double, dur: Double ->
+        if (web?.tag == eventToken && eventToken == token && played && !terminal &&
+            pos.isFinite() && dur.isFinite()) progress(pos, dur)
+    }
+    LaunchedEffect(web, token) {
+        reportStatus("Connecting to YouTube…", false)
+        val view = web ?: return@LaunchedEffect
+        view.tag = token
+        view.doOnLayout {
+            if (view.tag != token) return@doOnLayout
+            val host = if (prefs.playerVariant == 0) "https://www.youtube.com"
+                else "https://www.youtube-nocookie.com"
+            view.loadDataWithBaseURL(YOUTUBE_APP_ORIGIN,
+                embedHtml(clip.videoId, host, muted = true, unmuteOnPlay = true,
+                    startSeconds = startSeconds, miniToken = token,
+                    ccEnabled = captions, initialRate = rate), "text/html", "utf-8", null)
         }
     }
-    LaunchedEffect(clip.videoId) {
-        val w = webRef.value ?: return@LaunchedEffect
-        val id = safeYtId(clip.videoId)
-        if (id == loadedIdRef.value) return@LaunchedEffect
-        loadedIdRef.value = id
-        w.evaluateJavascript(
-            "if(window.player&&player.loadVideoById){player.mute();player.loadVideoById('$id');}" +
-                "else{window.pendingId='$id';}", null)
+    LaunchedEffect(web, token, appActive, terminal) {
+        val view = web ?: return@LaunchedEffect
+        if (appActive) view.onResume()
+        view.evaluateJavascript("if(window.setNativePlayback)setNativePlayback($token,${appActive && !terminal});", null)
+        if (!appActive) view.onPause()
     }
-    // v1.13 fail->next fuse: no PLAYING state within 20s (e.g.
-    // unmuted-autoplay block, dead embed) = failed clip, move next.
-    // Never sit black. Bound via FailTracker in onError.
-    LaunchedEffect(clip.videoId, paused) {
-        if (!paused) {
+    LaunchedEffect(web, token, ready, captions, rate) {
+        if (ready) web?.evaluateJavascript("setPlayerOptions($token,$rate,${if (captions) 1 else 0});", null)
+    }
+    LaunchedEffect(web, token, ready, seekRequest) {
+        val target = seekRequest?.second?.takeIf { it.isFinite() && it >= 0 } ?: return@LaunchedEffect
+        if (ready && !terminal) web?.evaluateJavascript("if(window.token===$token&&window.ready)player.seekTo($target,true);", null)
+    }
+    LaunchedEffect(web, token, played, appActive, terminal) {
+        if (web != null && appActive && !played && !terminal) {
             delay(20_000)
-            if (!miniPlaying && !paused) {
-                Log.w("SreebPlayer", "mini no-playing fuse videoId=${clip.videoId}")
-                errorState(-2)
+            if (web?.tag == token && foreground && !played && !terminal) {
+                fail(MiniFailure.timeout(apiLoaded, ready))
             }
         }
     }
-
-    Column(modifier.width(380.dp)
-        .border(2.dp, Noir.Gold, RoundedCornerShape(Noir.CardRadius + 3.dp))
-        .padding(4.dp)
-        .clip(RoundedCornerShape(Noir.CardRadius))
-        .background(Noir.Panel)
-        .clickable { onExpand(index, positionSec) }) {
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { context ->
-                    val container = FrameLayout(context)
-                    val web = WebView(context).apply {
-                        webRef.value = this
-                        setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                        setBackgroundColor(AndroidColor.BLACK)
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.mediaPlaybackRequiresUserGesture = false
-                        settings.loadsImagesAutomatically = true
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        settings.setSupportZoom(false)
-                        settings.cacheMode = WebSettings.LOAD_DEFAULT
-                        webViewClient = WebViewClient()
-                        webChromeClient = FullscreenChromeClient(this)
-                        addJavascriptInterface(object {
-                            @JavascriptInterface
-                            fun onEnded() { post { advanceState(true, true) } }
-                            @JavascriptInterface
-                            fun onError(code: Int) { post { errorState(code) } }
-                            @JavascriptInterface
-                            fun onState(state: Int) {
-                                Log.i("SreebPlayer", "mini state=$state index=$index")
-                                post {
-                                    guard.onState(state)
-                                    if (state == 1) miniPlaying = true
-                                }
-                            }
-                            @JavascriptInterface
-                            fun onDuration(d: Double) { post { if (d > 0) durationSec = d } }
-                            @JavascriptInterface
-                            fun onPosition(pos: Double, dur: Double) {
-                                post {
-                                    if (pos >= 0) positionSec = pos
-                                    if (dur > 0) durationSec = dur
-                                    if (pos - lastPosLogSec >= 10.0) {
-                                        lastPosLogSec = pos
-                                        Log.i("SreebPlayer", "mini pos=" +
-                                            "${Logic.formatClock(pos)}/" +
-                                            Logic.formatClock(dur) + " index=$index")
-                                    }
-                                }
-                            }
-                        }, "Android")
-                        val host = if (variant == 0) "https://www.youtube.com"
-                            else "https://www.youtube-nocookie.com"
-                        loadedIdRef.value = safeYtId(clip.videoId)
-                        loadDataWithBaseURL(host,
-                            embedHtml(clip.videoId, host, muted = true,
-                                unmuteOnPlay = true,
-                                startSeconds = startSeconds),
-                            "text/html", "utf-8", null)
-                        onResume()
-                    }
-                    container.addView(web, FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT))
-                    (web.webChromeClient as? FullscreenChromeClient)?.container = container
-                    Log.i("SreebPlayer", "mini start videoId=${clip.videoId} " +
-                        "category=$category index=$index")
-                    container
-                },
-                onRelease = {
-                    webRef.value?.evaluateJavascript("if(window.player&&player.stopVideo)player.stopVideo();", null)
-                    webRef.value?.stopLoading(); webRef.value?.loadUrl("about:blank")
-                    webRef.value?.destroy()
-                    webRef.value = null
-                },
-            )
-            Text("▶ PLAYING · ${Logic.categoryLabel(category).uppercase()} ∞",
-                color = Noir.GoldLight, fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold, letterSpacing = 2.sp,
-                modifier = Modifier.align(Alignment.TopStart)
-                    .background(Color(0xCC0E0C0B))
-                    .padding(horizontal = 8.dp, vertical = 3.dp))
-        }
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-            Text(clip.title, color = Noir.Ivory, fontSize = 14.sp, lineHeight = 17.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("${Logic.formatClock(positionSec)} / ${Logic.formatClock(durationSec)}" +
-                    if (paused) "  ❚❚" else "",
-                    color = Noir.Muted, fontSize = 12.sp)
-                Spacer(Modifier.width(8.dp))
-                Box(Modifier.weight(1f).height(3.dp)
-                    .clip(RoundedCornerShape(2.dp)).background(Color(0xFF4D4753))) {
-                    val frac = if (durationSec > 0)
-                        (positionSec / durationSec).toFloat().coerceIn(0f, 1f) else 0f
-                    Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(Noir.Gold))
+    AndroidView(modifier = modifier.background(Color.Black),
+        factory = { context ->
+            val container = FrameLayout(context)
+            val view = WebView(context).apply {
+                setBackgroundColor(AndroidColor.BLACK)
+                isFocusable = false
+                isFocusableInTouchMode = false
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.setSupportZoom(false)
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                        request.isForMainFrame
                 }
+                webChromeClient = FullscreenChromeClient(this).also { it.container = container }
+                addJavascriptInterface(object {
+                    @JavascriptInterface
+                    fun onMiniEvent(token: Int, event: String, value: Int) { post { eventHandler(token, event, value) } }
+                    @JavascriptInterface
+                    fun onMiniPosition(token: Int, pos: Double, dur: Double) { post { progressHandler(token, pos, dur) } }
+                }, "Android")
             }
-            Text(if (skippedNote.isNotBlank()) skippedNote
-                else if (controlsActive)
-                    "◀▶ seek · hold prev/next · OK pause · ▲ full · ▼ close · Back release"
-                else "MENU = mini controls · OK on card = full screen",
-                color = if (controlsActive) Noir.GoldLight else Noir.Caption,
-                fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
+            container.addView(view, FrameLayout.LayoutParams(-1, -1))
+            web = view
+            container
+        },
+        onRelease = { container ->
+            (container.getChildAt(0) as? WebView)?.let { view ->
+                view.tag = null
+                view.stopLoading()
+                (view.webChromeClient as? FullscreenChromeClient)?.onHideCustomView()
+                container.removeView(view)
+                view.destroy()
+            }
+            web = null
+        },
+    )
 }
