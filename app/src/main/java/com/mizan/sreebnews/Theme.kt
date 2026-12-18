@@ -100,9 +100,9 @@ object C01 {
     val PillBorder = Color(0xFF333E4D)
     val NavActive = Color(0xFF232C38)
     val TextPrimary = Color(0xFFF3F6FA)
-    val TextSecondary = Color(0xFF9AA5B4)
+    val TextSecondary = Color(0xFFBBCAD9)
     val TextDim = Color(0xFF738091)
-    val FocusRing = Color(0xFFE6ECF5)
+    val FocusRing = Color(0xFF71F6C0)
 }
 
 @Composable
@@ -178,17 +178,17 @@ fun CategoryPill(
             .clip(shape)
             .background(
                 when {
-                    selected -> C01.PillActive
+                    selected -> C01.FocusRing
                     focused -> Color.White.copy(alpha = 0.14f)
-                    else -> C01.PillFill
+                    else -> Color.Transparent
                 }
             )
             .border(
                 width = if (focused) 1.5.dp else 1.dp,
                 color = when {
-                    focused -> C01.FocusRing
-                    selected -> Color(0xFF56657A)
-                    else -> C01.PillBorder
+                    focused -> Color.White
+                    selected -> C01.FocusRing
+                    else -> Color.Transparent
                 },
                 shape = shape,
             )
@@ -200,12 +200,12 @@ fun CategoryPill(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
             ) { onClick() }
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            color = if (selected || focused) C01.TextPrimary else C01.TextSecondary,
+            color = if (selected) C01.Canvas else C01.TextPrimary,
             fontSize = 12.5.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
@@ -286,13 +286,12 @@ fun FeedCard(
     Box(
         modifier
             .clip(shape)
-            .background(if (active || focused) C01.CardActive else C01.Card)
+            .background(if (focused) C01.CardActive else if (active) Color(0x241DBA95) else Color(0x44071018))
             .border(
-                width = if (focused || active) 1.5.dp else 1.dp,
+                width = if (focused) 2.dp else 0.dp,
                 color = when {
                     focused -> C01.FocusRing
-                    active -> Color(0xFF6B7F99)
-                    else -> C01.CardBorder
+                    else -> Color.Transparent
                 },
                 shape = shape,
             )
@@ -553,7 +552,7 @@ private fun fetchThumbBytes(ctx: android.content.Context, url: String): ByteArra
     }
     var c: HttpURLConnection? = null
     return try {
-        c = openHttpsResponse(url, 6000, "SreebNews/1.25 (Android TV)") ?: return null
+        c = openHttpsResponse(url, 6000, "SreebNews/1.26 (Android TV)") ?: return null
         c.inputStream.use { NetLimits.bytes(it, limit) }
     } finally {
         try { c?.disconnect() } catch (_: Exception) { }

@@ -37,7 +37,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.supervisorScope
@@ -125,7 +124,10 @@ fun SreebApp(appActive: Boolean = true) {
     val ctx = LocalContext.current
     // This composition remains mounted across tabs and cancels work on Activity disposal.
     val scope = rememberCoroutineScope()
-    var prefs by remember { mutableStateOf(PrefsStore.load(ctx)) }
+    val stored by produceState<UserPrefs?>(null, ctx) {
+        value = withContext(Dispatchers.IO) { PrefsStore.load(ctx.applicationContext) }
+    }
+    val prefs = stored ?: return
     var sourcePrefsVersion by remember { mutableIntStateOf(0) }
     var screen by remember {
         mutableStateOf(if (prefs.setupDone || prefs.setupSkipped) Screen.HOME else Screen.SETUP)
@@ -134,25 +136,20 @@ fun SreebApp(appActive: Boolean = true) {
     var queue by remember { mutableStateOf<List<Clip>>(emptyList()) }
     var headlines by remember { mutableStateOf<List<Headline>>(emptyList()) }
     var live by remember { mutableStateOf<List<LiveChannel>>(emptyList()) }
-    var newscastStart by remember { mutableIntStateOf(0) }
-    var selectedHeadline by remember { mutableStateOf<Headline?>(null) }
     var report by remember { mutableStateOf(FetchReport()) }
     var loading by remember { mutableStateOf(false) }
     var weather by remember { mutableStateOf<Repository.Weather?>(null) }
     var statusMsg by remember { mutableStateOf("") }
-    var queueNote by remember { mutableStateOf("") }
     var allClips by remember { mutableStateOf<List<Clip>>(emptyList()) }
-    var headlineJob by remember { mutableStateOf<Job?>(null) }
-    // v1.7: continuous categorized newscast. Category persists;
-    // hero and full-screen share queue + position.
     var category by remember { mutableStateOf(prefs.category) }
     var liveMode by remember { mutableStateOf(false) }
     var playLiveOnVisible by remember { mutableStateOf(true) }
     // v1.9: category counts computed on Default, never in
     // composition (v1.8 classified the 694 pool on Main).
     var counts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var watchedVersion by remember { mutableIntStateOf(0) }
     val fallbackPool = if (allClips.isEmpty()) queue else emptyList()
-    LaunchedEffect(allClips, fallbackPool, sourcePrefsVersion) {
+    LaunchedEffect(allClips, fallbackPool, sourcePrefsVersion, watchedVersion) {
         val pool = allClips.ifEmpty { fallbackPool }
         if (pool.isNotEmpty()) {
             val prefsSnap = prefs.snapshot()
@@ -166,34 +163,28 @@ fun SreebApp(appActive: Boolean = true) {
         }
     }
     var heroIdx by remember { mutableIntStateOf(0) }
-    // v1.11 mini player + playing highlight + headline memory.
-    var homeResume by remember { mutableStateOf<Pair<String, Double>?>(null) }
-    var newscastStartSec by remember { mutableDoubleStateOf(0.0) }
-    var playingHeadlineKey by remember { mutableStateOf("") }
-    var restoreHeadlineFocus by remember { mutableStateOf(false) }
-    // Headlines filtered by selected category (off Main).
-    var filteredHeadlines by remember { mutableStateOf<List<Headline>>(emptyList()) }
-    var headlineMatches by remember {
-        mutableStateOf<Map<String, Logic.HeadlineMatch?>>(emptyMap()) }
-    var headlineNotice by remember { mutableStateOf("") }
-    var watchedVersion by remember { mutableIntStateOf(0) }
-    LaunchedEffect(headlines, category, prefs.country, allClips, queue, watchedVersion) {
-        val rail = withContext(Dispatchers.Default) {
-            val pool = allClips.ifEmpty { queue }
-            val (entries, r) = Logic.headlineRailEntries(headlines, pool, prefs, category)
-            headlineMatches = entries.associate {
-                Logic.headlineKey(it.headline) to it.match }
-            filteredHeadlines = entries.map { it.headline }
-            val counts = Logic.headlineCategoryCounts(headlines, prefs)
-            Log.i("SreebPlayer", "headline counts " +
-                counts.entries.joinToString(" ") { "${it.key}=${it.value}" })
-            r
+    val history = category == "watched"
+    val videoIndex by produceState<VideoHeadlines?>(null, headlines, allClips, fallbackPool,
+        sourcePrefsVersion, watchedVersion, history) {
+        val snapshot = prefs.snapshot()
+        val pool = allClips.ifEmpty { fallbackPool }
+        val feed = headlines
+        val index = withContext(Dispatchers.Default) {
+            VideoHeadlines(feed, pool, snapshot, history)
         }
-        headlineNotice = rail.notice
-        Log.i("SreebPlayer", "headlines filter category=$category " +
-            "shown=${rail.items.size} matched=${rail.matched} " +
-            "fallback=${rail.fallback} total=${headlines.size}")
+        Log.i("SreebPlayer", "exact video counts history=$history " + index.counts())
+        value = index
     }
+    val rail = remember(videoIndex, category, watchedVersion) { videoIndex?.rail(category, prefs.watched) }
+    val headlineMatches = remember(rail) {
+        rail?.first.orEmpty().associate { Logic.headlineKey(it.headline) to it.match }
+    }
+    LaunchedEffect(rail, category) {
+        val r = rail?.second ?: return@LaunchedEffect
+        Log.i("SreebPlayer", "headlines filter category=$category shown=${r.items.size} " +
+            "matched=${r.matched} fallback=${r.fallback} total=${headlines.size}")
+    }
+    var requestedChannel by remember { mutableStateOf<LiveChannel?>(null) }
     var lastRefillMs by remember { mutableLongStateOf(0L) }
     // The integrated Live panel lives on Screen.HOME. Treat actual visibility as
     // ownership, rather than assuming the old standalone Screen.LIVE is mounted.
@@ -201,6 +192,7 @@ fun SreebApp(appActive: Boolean = true) {
     val liveFailures = remember { Logic.FailTracker() }
     val liveNow by rememberUpdatedState(live)
     val liveVisible = screen == Screen.HOME && liveMode && appActive
+    val liveVisibleNow by rememberUpdatedState(liveVisible)
     fun save() {
         val snap = prefs.snapshot()
         val appContext = ctx.applicationContext
@@ -223,12 +215,13 @@ fun SreebApp(appActive: Boolean = true) {
                 saveLatest()
             }
         }
-        liveController.onChannelFailed = { failed ->
+        liveController.onChannelFailed = failed@{ failed ->
+            if (!liveVisibleNow) return@failed
             val list = liveNow
             val key = Logic.normalizeLiveName(failed.name)
             val ids = list.map { Logic.normalizeLiveName(it.name) }
             val next = if (key !in ids) -1 else liveFailures.nextAfterFailure(ids, ids.indexOf(key), key, -1)
-            if (next in list.indices && liveFailures.failedCount < 3) liveController.play(list[next], afterFailure = true)
+            if (next in list.indices) liveController.play(list[next], afterFailure = true)
             else {
                 playLiveOnVisible = false
                 liveController.maximized = false
@@ -237,12 +230,15 @@ fun SreebApp(appActive: Boolean = true) {
         }
         onDispose { liveController.release() }
     }
-    LaunchedEffect(liveVisible, live.isNotEmpty()) {
+    LaunchedEffect(liveVisible, live.isNotEmpty(), requestedChannel) {
         if (!liveVisible) {
             if (liveController.isPlaying) {
                 playLiveOnVisible = !liveController.paused
                 liveController.stop()
             }
+        } else if (requestedChannel != null) {
+            requestedChannel?.let { liveController.play(it) }
+            requestedChannel = null
         } else if (playLiveOnVisible && !liveController.isPlaying && live.isNotEmpty()) {
             val selected = live.firstOrNull { it.name == liveController.preview?.name } ?: live.first()
             liveController.play(selected)
@@ -260,7 +256,7 @@ fun SreebApp(appActive: Boolean = true) {
                 Logic.categoryQueue(pool, prefsSnap, cat, System.currentTimeMillis())
             }
             if (category == cat) {
-                queue = rebuilt
+                queue = rebuilt.playableFor(category, prefs.watched)
                 heroIdx = 0
             }
         }
@@ -286,9 +282,10 @@ fun SreebApp(appActive: Boolean = true) {
             allClips = pool
             if (category == cat) {
                 val current = queue
-                queue = if (current.isEmpty()) fresh else {
+                val eligible = fresh.playableFor(cat, prefs.watched)
+                queue = if (current.isEmpty()) eligible else {
                     val existingIds = current.mapTo(HashSet()) { it.videoId }
-                    current + fresh.filter { it.videoId !in existingIds }
+                    current + eligible.filter { it.videoId !in existingIds }
                 }
             }
         }
@@ -298,12 +295,16 @@ fun SreebApp(appActive: Boolean = true) {
             val rebuilt = withContext(Dispatchers.Default) {
                 Logic.categoryQueue(pool, activeSnap, activeCat, System.currentTimeMillis())
             }
-            if (category == activeCat) queue = rebuilt
+            if (category == activeCat) queue = rebuilt.playableFor(category, prefs.watched)
         }
     }
 
     fun selectCategory(id: String) {
-        if (headlineJob?.isActive == true) { headlineJob?.cancel(); statusMsg = "" }
+
+        if (category != id) {
+            queue = emptyList()
+            heroIdx = 0
+        }
         category = id
         prefs.category = id
         save()
@@ -321,7 +322,7 @@ fun SreebApp(appActive: Boolean = true) {
                     "category=$id pool=${pool.size} queue=${q.size}")
                 q
             }
-            if (category == id) { queue = rebuilt; heroIdx = 0 }
+            if (category == id) { queue = rebuilt.playableFor(category, prefs.watched); heroIdx = 0 }
             android.util.Log.i("SreebPlayer",
                 "category select=$id queue=${rebuilt.size} pool=${pool.size}")
         }
@@ -344,18 +345,14 @@ fun SreebApp(appActive: Boolean = true) {
                     val sq = SnapshotStore.loadQueue(ctx)
                     if (sq.isNotEmpty()) {
                         allClips = sq
-                        queue = withContext(Dispatchers.Default) {
-                            Logic.categoryQueue(sq, prefs, category,
-                                System.currentTimeMillis()) }
+                        applyPool(sq)
                     }
                     val (sp, sh, sl) = SnapshotStore.loadPoolHeadlinesLive(ctx)
                     if (sp.isNotEmpty()) {
                         allClips = sp
                         needPoolHydrate = false
                         if (queue.isEmpty()) {
-                            queue = withContext(Dispatchers.Default) {
-                                Logic.categoryQueue(sp, prefs, category,
-                                    System.currentTimeMillis()) }
+                            applyPool(sp)
                         }
                     }
                     headlines = sh
@@ -376,7 +373,7 @@ fun SreebApp(appActive: Boolean = true) {
                 if (needPoolHydrate || (queue.isEmpty() && headlines.isEmpty() && live.isEmpty())) {
                     scope.launch {
                       try {
-                        val c = Repository.cachedClips(ctx, prefs)
+                        val c = Repository.cachedClips(ctx, prefs.snapshot())
                         if (c.isNotEmpty()) {
                             val pool = c.values.flatten()
                             applyPool(pool)
@@ -389,7 +386,7 @@ fun SreebApp(appActive: Boolean = true) {
                 if (queue.isEmpty() && headlines.isEmpty() && live.isEmpty()) {
                     scope.launch {
                       try {
-                        val h = Repository.cachedHeadlines(ctx, prefs)
+                        val h = Repository.cachedHeadlines(ctx, prefs.snapshot())
                         if (headlines.isEmpty() && h.isNotEmpty()) {
                             headlines = h
                             SnapshotStore.saveHeadlines(ctx, h)
@@ -398,7 +395,7 @@ fun SreebApp(appActive: Boolean = true) {
                     }
                     scope.launch {
                       try {
-                        val l = Repository.cachedLive(ctx, prefs)
+                        val l = Repository.cachedLive(ctx, prefs.snapshot())
                         if (live.isEmpty() && l.isNotEmpty()) {
                             live = l
                             SnapshotStore.saveLive(ctx, l)
@@ -413,7 +410,9 @@ fun SreebApp(appActive: Boolean = true) {
                 supervisorScope {
                     val clipsJob = async { // Main-confined state writes; heavy work suspends to IO/Default inside Repository
                         try {
-                            val clips = Repository.loadClips(ctx, prefs, rep, force)
+                            val clips = Repository.loadClips(ctx, prefs.snapshot(), rep, force) { early ->
+                                if (queue.isEmpty() && early.isNotEmpty()) applyPool(early)
+                            }
                             val pool = clips.values.flatten()
                             applyPool(pool)
                             if (pool.isNotEmpty()) SnapshotStore.savePool(ctx, pool)
@@ -426,7 +425,7 @@ fun SreebApp(appActive: Boolean = true) {
                     }
                     val headlinesJob = async { // Main-confined state writes; heavy work suspends to IO/Default inside Repository
                         try {
-                            val h = Repository.loadHeadlines(ctx, prefs, rep, force)
+                            val h = Repository.loadHeadlines(ctx, prefs.snapshot(), rep, force)
                             if (h.isNotEmpty()) {
                                 headlines = h
                                 SnapshotStore.saveHeadlines(ctx, h)
@@ -441,7 +440,7 @@ fun SreebApp(appActive: Boolean = true) {
                     }
                     val liveJob = async { // Main-confined state writes; heavy work suspends to IO/Default inside Repository
                         try {
-                            val l = Repository.loadLive(ctx, prefs, rep, force)
+                            val l = Repository.loadLive(ctx, prefs.snapshot(), rep, force)
                             if (l.isNotEmpty()) {
                                 live = l
                                 SnapshotStore.saveLive(ctx, l)
@@ -462,7 +461,7 @@ fun SreebApp(appActive: Boolean = true) {
                 }
                 rep.lastFetchMs = System.currentTimeMillis()
                 statusMsg = when {
-                    queue.isEmpty() && headlines.isEmpty() ->
+                    queue.isEmpty() && allClips.isEmpty() && headlines.isEmpty() && live.isEmpty() ->
                         "No network and no cache yet — check connection, then Refresh."
                     else -> ""
                 }
@@ -480,8 +479,7 @@ fun SreebApp(appActive: Boolean = true) {
         }
     }
 
-    /** Continuous refill: fresh category clips not already queued,
-     *  then oldest-watched recycle (inside categoryQueue). Also
+    /** Append only newly eligible clips. Also
      *  kicks a TTL-cached background refresh at most every 10 min
      *  so new clips keep arriving without hammering feeds. */
     fun refillQueue(): Boolean {
@@ -504,7 +502,7 @@ fun SreebApp(appActive: Boolean = true) {
             }
             if (category == cat && more.isNotEmpty()) {
                 val existing = queue.mapTo(HashSet()) { it.videoId }
-                val unique = more.filter { it.videoId !in existing }
+                val unique = more.playableFor(cat, prefs.watched).filter { it.videoId !in existing }
                 if (unique.isNotEmpty()) queue = queue + unique
             }
             android.util.Log.i("SreebPlayer",
@@ -545,67 +543,32 @@ fun SreebApp(appActive: Boolean = true) {
 
 
 
-    /** Headline OK plays video: match a clip from that source's official
-     *  channel (fetching its feed on demand if needed), then the normal
-     *  queue continues after it. Never a dead-end text screen. */
-    fun playHeadline(h: Headline) {
-        // Remember last played headline for this category filter.
-        val idx = filteredHeadlines.indexOfFirst {
-            Logic.headlineKey(it) == Logic.headlineKey(h) }
-        prefs.headlinePos[category] =
-            Logic.encodeHeadlinePos(Logic.headlineKey(h), idx.coerceAtLeast(0))
-        playingHeadlineKey = Logic.headlineKey(h)
-        save()
-        headlineJob?.cancel()
-        headlineJob = scope.launch {
-            statusMsg = "Finding the clip for this headline…"
-            var pool = allClips.ifEmpty { queue }
-                .filter { category == "watched" || it.videoId !in prefs.watched }
-            var match = withContext(Dispatchers.Default) {
-                Logic.matchHeadlineForRail(h, pool, prefs, category)
-            }
-            if (match == null || !match.exact) {
-                val ids = Logic.headlineSourceIds(h.source)
-                for (id in ids) {
-                    val src = Catalog.byId(id) ?: continue
-                    val fresh = Repository.loadSourceClips(ctx, src)
-                    if (fresh.isNotEmpty()) {
-                        pool = (pool + fresh).distinctBy { it.videoId }
-                        val m = withContext(Dispatchers.Default) {
-                            Logic.matchHeadlineForRail(h, pool, prefs, category)
-                        }
-                        if (m != null && (match == null || m.exact)) match = m
-                        if (match?.exact == true) break
-                    }
-                }
-            }
-            statusMsg = ""
-            if (screen != Screen.HOME && screen != Screen.HEADLINE) return@launch
-            if (match == null) {
-                Toast.makeText(ctx, "No clip found for this headline yet",
-                    Toast.LENGTH_SHORT).show()
-            } else {
-                val rest = queue.filter {
-                    it.videoId != match.clip.videoId &&
-                        (category == "watched" || it.videoId !in prefs.watched) }
-                queue = listOf(match.clip) + rest
-                heroIdx = 0
-                queueNote = if (match.exact)
-                    "Clip for: ${h.title}"
-                else "No exact clip — latest from ${match.clip.sourceName}: ${h.title}"
-                newscastStart = 0; newscastStartSec = 0.0
-
-                liveMode = false
-                liveController.maximized = false
-                liveController.stop()
-                homeResume = null
-                if (!match.exact) Toast.makeText(ctx,
-                    "No exact match. Playing the latest clip from ${match.clip.sourceName}.",
-                    Toast.LENGTH_LONG).show()
-                // Play inside the integrated Home player instead of opening a separate screen.
-                screen = Screen.HOME
-            }
+    fun selectClip(clip: Clip) {
+        if (clip.videoId in prefs.watched && category != "watched") return
+        if (category == "watched" && clip.videoId !in prefs.watched) {
+            category = "all"
+            prefs.category = category
+            queue = listOf(clip)
+            heroIdx = 0
+            save()
+            refillQueue()
         }
+        requestedChannel = null
+        liveMode = false
+        liveController.maximized = false
+        liveController.stop()
+        val idx = queue.indexOfFirst { it.videoId == clip.videoId }
+        if (idx >= 0) heroIdx = idx
+        else {
+            queue = listOf(clip) + queue
+            heroIdx = 0
+        }
+    }
+
+    fun playHeadline(h: Headline) {
+        // Activate the exact video shown. Never re-match a changed pool on OK.
+        val match = headlineMatches[Logic.headlineKey(h)] ?: return
+        if (match.exact) selectClip(match.clip)
     }
 
     // Persist prefs (category, watched history, scores, headline positions) when leaving the app.
@@ -673,18 +636,14 @@ fun SreebApp(appActive: Boolean = true) {
                     prefs = prefs, queue = queue, counts = counts,
                     category = category, heroIdx = heroIdx,
                     appActive = appActive,
-                    resumeClip = homeResume,
-                    onResumeReceived = { homeResume = null },
+
                     onHeroIdx = { heroIdx = it },
                     onCategory = { selectCategory(it) },
                     onNeedMore = { refillQueue() },
-                    headlines = filteredHeadlines,
-                    headlineNotice = headlineNotice,
-                    totalHeadlines = headlines.size,
-                    playingHeadlineKey = playingHeadlineKey,
+                    headlines = rail?.second?.items.orEmpty(),
+                    headlineNotice = rail?.second?.notice ?: "Matching video headlines…",
                     headlineMatches = headlineMatches,
                     headlineRestore = prefs.headlinePos[category],
-                    restoreHeadlineFocus = restoreHeadlineFocus,
                     onHeadlineFocused = { h, idx ->
                         prefs.headlinePos[category] = Logic.encodeHeadlinePos(
                             Logic.headlineKey(h), idx); save()
@@ -692,19 +651,6 @@ fun SreebApp(appActive: Boolean = true) {
                     weather = weather, diag = diag, loading = loading,
                     onTab = { goTab(it) },
                     statusMsg = statusMsg,
-                    onPlayNewscast = { startIdx, position ->
-                        queueNote = ""
-                        if (queue.isEmpty()) {
-                            Toast.makeText(ctx, "No clips yet — Refresh first",
-                                Toast.LENGTH_SHORT).show()
-                            refresh()
-                        } else {
-                            newscastStart = startIdx; newscastStartSec = position
-
-                            liveController.stop()
-                            screen = Screen.NEWSCAST
-                        }
-                    },
                     onHeadline = { playHeadline(it) },
                     onHeadlineInfo = { playHeadline(it) },
                     onRefresh = { refresh(force = true) },
@@ -712,43 +658,50 @@ fun SreebApp(appActive: Boolean = true) {
                         setupNav = Logic.SetupNav(0); screen = Screen.SETUP
                     },
                     onConfirmPlace = {
-                        setupNav = Logic.SetupNav(1, singleStep = true)
-                        screen = Screen.SETUP
+                        val nearby = bloomingtonSuggestion(prefs)
+                        if (nearby != null) {
+                            val (city, region, point) = nearby
+                            Logic.confirmPlace(prefs, city, region, point.first, point.second)
+                            save()
+                            rebuildQueueFromPool()
+                            scope.launch { weather = Repository.weather(point.first, point.second) }
+                            refresh()
+                        } else {
+                            setupNav = Logic.SetupNav(1, singleStep = true)
+                            screen = Screen.SETUP
+                        }
                     },
-                    onClipWatched = { clip ->
+                    onClipWatched = completed@{ clip ->
+                        if (queue.getOrNull(heroIdx)?.videoId != clip.videoId) return@completed
+                        prefs.scores[clip.sourceId] = Logic.updateScore(
+                            prefs.scores[clip.sourceId] ?: 0.0, 0, true)
                         if (prefs.watched.add(clip.videoId)) {
                             watchedVersion++
                             prefs.watchedOrder.remove(clip.videoId)
                             prefs.watchedOrder.add(clip.videoId)
-                            save()
                         }
+                        val next = afterCompletion(queue, clip.videoId, prefs.watched, category)
+                        queue = next.clips
+                        heroIdx = next.index
+                        save()
+                        if (queue.size <= 2) refillQueue()
                     },
                     allClips = allClips,
-                    onPlayClip = { clip ->
-                        if (headlineJob?.isActive == true) { headlineJob?.cancel(); statusMsg = "" }
-                        liveMode = false
-                        liveController.maximized = false
-                        liveController.stop()
-                        val idx = queue.indexOfFirst { it.videoId == clip.videoId }
-                        if (idx >= 0) {
-                            heroIdx = idx
-                        } else {
-                            queue = listOf(clip) + queue
-                            heroIdx = 0
-                        }
+                    onPlayClip = { selectClip(it) },
+                    onTune = { ch ->
+                        requestedChannel = ch
+                        playLiveOnVisible = true
+                        liveMode = true
                     },
                     liveChannels = live,
                     liveController = liveController,
                     liveMode = liveMode,
                     onToggleLive = { enable ->
+                        requestedChannel = null
                         liveMode = enable
                         if (enable) {
 
                             playLiveOnVisible = true
-                            if (appActive && !liveController.isPlaying) {
-                                (live.firstOrNull { it.name == liveController.preview?.name } ?: live.firstOrNull())
-                                    ?.let(liveController::play)
-                            }
                         } else {
                             liveController.maximized = false
                             liveController.stop()
@@ -762,30 +715,7 @@ fun SreebApp(appActive: Boolean = true) {
                         screen = Screen.HOME
                     }
                 }
-                Screen.NEWSCAST -> NewscastScreen(
-                    queue = queue, prefs = prefs, note = queueNote,
-                    startIndex = newscastStart, category = category,
-                    appActive = appActive, startSeconds = newscastStartSec,
-                    onExit = { idx, posSec ->
-                        // Return straight to the single integrated Home player (no floating mini player).
-                        heroIdx = idx
-                        homeResume = queue.getOrNull(idx)?.videoId?.let { it to posSec }
-
-                        restoreHeadlineFocus = playingHeadlineKey.isNotBlank()
-                        save(); screen = Screen.HOME
-                        Log.i("SreebPlayer", "return to home player index=$idx pos=$posSec")
-                    },
-                    onWatched = { clip, secs, finished ->
-                        prefs.watched.add(clip.videoId)
-                        prefs.watchedOrder.remove(clip.videoId)
-                        prefs.watchedOrder.add(clip.videoId)
-                        prefs.scores[clip.sourceId] = Logic.updateScore(
-                            prefs.scores[clip.sourceId] ?: 0.0, secs, finished)
-                        save()
-                    },
-                    onNeedMore = { refillQueue() },
-                    onIndexChange = { heroIdx = it },
-                )
+                Screen.NEWSCAST,
                 Screen.HEADLINE -> {
                     LaunchedEffect(Unit) { screen = Screen.HOME }
                 }
@@ -805,7 +735,7 @@ fun SreebApp(appActive: Boolean = true) {
                         Toast.makeText(ctx, "Learning reset", Toast.LENGTH_SHORT).show()
                     },
                     onClearWatched = {
-                        prefs.watched.clear(); prefs.watchedOrder.clear()
+                        prefs.watched.clear(); prefs.watchedOrder.clear(); watchedVersion++
                         save(); rebuildQueueFromPool(); refresh()
                         Toast.makeText(ctx, "Watched history cleared",
                             Toast.LENGTH_SHORT).show()
@@ -909,15 +839,6 @@ fun TopTabs(
 
 // ---------------- Home: Fanous highlight newscast + headlines ----------------
 
-/**
- * v1.8 HOME screen: category row + Fanous highlight hero = My
- * Newscast playing continuously, muted in the framed card, OK =
- * full-screen with sound; headlines, ticker, weather/clock,
- * diagnostics. Live moved to its own Fanous screen (top tabs).
- * Initial focus: Play. D-pad Up: headlines -> hero -> categories
- * -> tabs.
- */
-
 /** v1.23: HomeScreen split for dex verifier (VerifyError copy1 v19<-v257
  *  on the monolithic composable). State + args holders let sidebar /
  *  pills / stage / rail / search live in small composables. */
@@ -928,18 +849,12 @@ class HomeArgs(
     val onCategory: (String) -> Unit, val onNeedMore: () -> Boolean,
     val headlines: List<Headline>,
     val headlineNotice: String,
-    val totalHeadlines: Int,
-    val playingHeadlineKey: String,
     val headlineMatches: Map<String, Logic.HeadlineMatch?>,
     val headlineRestore: String?,
-    val restoreHeadlineFocus: Boolean,
     val onHeadlineFocused: (Headline, Int) -> Unit,
     val weather: Repository.Weather?,
     val diag: String, val loading: Boolean, val statusMsg: String,
     val onTab: (Screen) -> Unit,
-    val onPlayNewscast: (Int, Double) -> Unit,
-    val resumeClip: Pair<String, Double>?,
-    val onResumeReceived: () -> Unit,
     val onHeadline: (Headline) -> Unit, val onHeadlineInfo: (Headline) -> Unit,
     val onRefresh: () -> Unit, val onFinishSetup: () -> Unit,
     val onConfirmPlace: () -> Unit,
@@ -950,6 +865,7 @@ class HomeArgs(
     val liveController: LiveController?,
     val liveMode: Boolean,
     val onToggleLive: (Boolean) -> Unit,
+    val onTune: (LiveChannel) -> Unit,
     val onSavePrefs: () -> Unit,
 )
 
@@ -972,14 +888,11 @@ class HomeState(prefs: UserPrefs) {
     var playerStatus by mutableStateOf("")
     var playerFailed by mutableStateOf(false)
     var failures: Logic.FailTracker = Logic.FailTracker()
-    var incomingResume by mutableStateOf<Pair<String, Double>?>(null)
     val searchFieldFocus = FocusRequester()
     var openLiveStage: () -> Unit = {}
-    var stageStart: Double = 0.0
     var advancePlayer: (Boolean) -> Boolean = { false }
     var retryOrExpand: () -> Unit = {}
     var failCategory: String? = null
-    var resumeInit: Boolean = false
     var posSec by position
     var durSec by duration
     var isScrubbing by scrubbing
@@ -992,6 +905,16 @@ class HomeState(prefs: UserPrefs) {
     fun speedLabel(sp: Float): String = when (sp) {
         1f -> "1×"; 1.25f -> "1.25×"; 1.5f -> "1.5×"; 2f -> "2×"; else -> "0.75×"
     }
+    var fullscreen by mutableStateOf(false)
+    var paused by mutableStateOf(false)
+    var awake by mutableStateOf(true)
+    var interaction by mutableIntStateOf(0)
+    fun wake() { interaction++; awake = true }
+    val placeFocus = FocusRequester()
+    val railFocus = FocusRequester()
+    val alternateFocus = FocusRequester()
+    val shortcuts = List(4) { FocusRequester() }
+    var pendingFocus by mutableStateOf<FocusRequester?>(null)
     val playFocus = FocusRequester()
     val prevFocus = FocusRequester()
     val nextFocus = FocusRequester()
@@ -1036,18 +959,12 @@ fun HomeScreen(
     onCategory: (String) -> Unit, onNeedMore: () -> Boolean,
     headlines: List<Headline>,
     headlineNotice: String = "",
-    totalHeadlines: Int = headlines.size,
-    playingHeadlineKey: String = "",
     headlineMatches: Map<String, Logic.HeadlineMatch?> = emptyMap(),
     headlineRestore: String? = null,
-    restoreHeadlineFocus: Boolean = false,
     onHeadlineFocused: (Headline, Int) -> Unit = { _, _ -> },
     weather: Repository.Weather?,
     diag: String, loading: Boolean, statusMsg: String,
     onTab: (Screen) -> Unit,
-    onPlayNewscast: (Int, Double) -> Unit,
-    resumeClip: Pair<String, Double>? = null,
-    onResumeReceived: () -> Unit = {},
     onHeadline: (Headline) -> Unit, onHeadlineInfo: (Headline) -> Unit,
     onRefresh: () -> Unit, onFinishSetup: () -> Unit,
     onConfirmPlace: () -> Unit,
@@ -1058,28 +975,26 @@ fun HomeScreen(
     liveController: LiveController? = null,
     liveMode: Boolean = false,
     onToggleLive: (Boolean) -> Unit = {},
+    onTune: (LiveChannel) -> Unit = {},
     onSavePrefs: () -> Unit = {},
 ) {
     val s = remember { HomeState(prefs) }
     val a = HomeArgs(
         prefs, queue, counts, category, heroIdx, appActive, onHeroIdx,
-        onCategory, onNeedMore, headlines, headlineNotice, totalHeadlines,
-        playingHeadlineKey, headlineMatches, headlineRestore,
-        restoreHeadlineFocus, onHeadlineFocused,
-        weather, diag, loading, statusMsg, onTab, onPlayNewscast, resumeClip, onResumeReceived,
+        onCategory, onNeedMore, headlines, headlineNotice, headlineMatches,
+        headlineRestore, onHeadlineFocused,
+        weather, diag, loading, statusMsg, onTab,
         onHeadline, onHeadlineInfo, onRefresh, onFinishSetup,
         onConfirmPlace, onClipWatched, allClips, onPlayClip, liveChannels,
-        liveController, liveMode, onToggleLive, onSavePrefs,
+        liveController, liveMode, onToggleLive, onTune, onSavePrefs,
     )
     if (s.failCategory != category) {
         s.failCategory = category
         s.failures = Logic.FailTracker()
     }
-    if (!s.resumeInit) {
-        s.resumeInit = true
-        s.incomingResume = resumeClip
-    }
-    LaunchedEffect(Unit) { if (s.incomingResume != null) onResumeReceived() }
+    s.safeIdx = a.heroIdx.coerceIn(0, (a.queue.size - 1).coerceAtLeast(0))
+    s.hero = a.queue.getOrNull(s.safeIdx)
+    HomeRemote(s, a)
     LaunchedEffect(s.searchMode) {
         if (s.searchMode) {
             repeat(4) {
@@ -1088,52 +1003,9 @@ fun HomeScreen(
             }
         }
     }
-    val currentFocusState by rememberUpdatedState(s.currentFocus)
-    val liveModeState by rememberUpdatedState(a.liveMode)
-    val liveChannelsState by rememberUpdatedState(a.liveChannels)
-    DisposableEffect(Unit) {
-        KeyBus.handler = { code ->
-            when {
-                code == KeyEvent.KEYCODE_INFO && !liveModeState && s.focusedHeadline != null -> {
-                    a.onHeadlineInfo(s.focusedHeadline!!); true
-                }
-                code == KeyEvent.KEYCODE_BACK && s.searchMode -> {
-                    s.searchMode = false
-                    runCatching { s.searchNavFocus.requestFocus() }
-                    true
-                }
-                code == KeyEvent.KEYCODE_BACK && liveModeState && a.liveController?.maximized == true -> {
-                    if (a.liveController.showOverlay) a.liveController.showOverlay = false
-                    else a.liveController.maximized = false
-                    true
-                }
-                liveModeState && a.liveController != null && (code == KeyEvent.KEYCODE_CHANNEL_UP ||
-                    code == KeyEvent.KEYCODE_CHANNEL_DOWN) -> {
-                    a.liveController.zap(if (code == KeyEvent.KEYCODE_CHANNEL_UP) 1 else -1, liveChannelsState)
-                    true
-                }
-                liveModeState && a.liveController?.maximized == true && !a.liveController.showOverlay -> when (code) {
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> { a.liveController.zap(-1, liveChannelsState); true }
-                    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> { a.liveController.zap(1, liveChannelsState); true }
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_INFO -> {
-                        a.liveController.showOverlay = true; true
-                    }
-                    else -> false
-                }
-                code == KeyEvent.KEYCODE_BACK &&
-                    Logic.backConsumed(Screen.HOME, currentFocusState, false) -> {
-                    try { s.playFocus.requestFocus() } catch (_: Exception) { }
-                    Log.i("SreebNav", "back home -> focus=home-play")
-                    true
-                }
-                else -> false
-            }
-        }
-        onDispose { KeyBus.handler = null }
-    }
     s.visibleCats = remember(a.counts, a.category) {
         Logic.categories.filter { (id, _) ->
-            id == "all" || id == "recent" || id == "watched" || (a.counts[id] ?: 0) > 0 || id == a.category
+            id != "recent" && id != "watched"
         }
     }
     s.visibleHeadlines = a.headlines
@@ -1155,43 +1027,28 @@ fun HomeScreen(
     }
 
     s.resolveHeadFocus = resolveHead@{
+        if (a.liveMode || s.rightRailTab == "upnext") return@resolveHead s.railFocus
         if (s.attachedHeads[s.lastFocusedHead] == true)
             return@resolveHead s.headRequesters[s.lastFocusedHead] ?: FocusRequester.Default
         val firstIdx = s.visibleHeadlines.indices.firstOrNull { s.attachedHeads[it] == true }
-        return@resolveHead if (firstIdx != null) s.headRequesters[firstIdx] ?: s.playFocus else s.playFocus
+        return@resolveHead if (firstIdx != null) s.headRequesters[firstIdx] ?: s.railFocus else s.railFocus
     }
 
-    LaunchedEffect(s.visibleHeadlines.size, a.category) {
-        if (s.visibleHeadlines.isNotEmpty() && s.restoreIdx > 0) {
-            try { s.headlineListState.scrollToItem(s.restoreIdx) } catch (_: Exception) { }
-        }
-        if (a.restoreHeadlineFocus && s.visibleHeadlines.isNotEmpty()) {
-            s.lastFocusedHead = s.restoreIdx
-            delay(120)
-            try { s.resolveHeadFocus().requestFocus() } catch (_: Exception) { }
-        }
-    }
-    // v1.23 rail sync: highlight + auto-scroll to the headline whose
-    // clip is playing (or the last clicked headline); never steal focus.
-    LaunchedEffect(a.playingHeadlineKey, a.liveMode, s.hero?.videoId,
-        a.headlineMatches, s.visibleHeadlines) {
-        if (!a.liveMode && s.visibleHeadlines.isNotEmpty()) {
-            val heroId = s.hero?.videoId
-            val matchIdx = s.visibleHeadlines.indexOfFirst { h ->
-                Logic.headlineKey(h) == a.playingHeadlineKey ||
-                    (heroId != null &&
-                        a.headlineMatches[Logic.headlineKey(h)]?.clip?.videoId == heroId)
+    LaunchedEffect(a.category, a.liveMode, s.hero?.videoId, a.headlineMatches, s.rightRailTab) {
+        if (!a.liveMode && s.visibleHeadlines.isNotEmpty() && s.rightRailTab == "headlines" &&
+            !s.currentFocus.startsWith("headline-")) {
+            val playing = s.visibleHeadlines.indexOfFirst {
+                a.headlineMatches[Logic.headlineKey(it)]?.clip?.videoId == s.hero?.videoId
             }
-            if (matchIdx >= 0) {
-                s.lastFocusedHead = matchIdx
-                try { s.headlineListState.animateScrollToItem(matchIdx) }
-                catch (_: Exception) { }
-            }
+            val target = if (playing >= 0) playing else s.restoreIdx
+            s.lastFocusedHead = target
+            val offset = if (a.headlineNotice.isBlank()) 0 else 1
+            if (target > 0 || playing >= 0) s.headlineListState.scrollToItem(target + offset)
         }
     }
     LaunchedEffect(a.liveMode, a.liveController?.preview?.name) {
-        if (a.liveMode && a.liveChannels.isNotEmpty()) {
-            val chIdx = a.liveChannels.indexOfFirst { it.name == a.liveController?.preview?.name }
+        if (a.liveMode && a.liveChannels.isNotEmpty() && !s.currentFocus.startsWith("live-ch-")) {
+            val chIdx = s.displayedLiveChannels.indexOfFirst { it.name == a.liveController?.preview?.name }
             if (chIdx >= 0) {
                 try { s.liveListState.scrollToItem(chIdx) } catch (_: Exception) { }
             }
@@ -1205,20 +1062,22 @@ fun HomeScreen(
         }
     }
 
-    s.safeIdx = a.heroIdx.coerceIn(0, (a.queue.size - 1).coerceAtLeast(0))
-    s.hero = a.queue.getOrNull(s.safeIdx)
     s.upNextListState = rememberLazyListState()
     s.displayedLiveChannels = remember(a.liveChannels, s.liveFavOnly, s.favoriteVersion) {
         if (s.liveFavOnly) a.liveChannels.filter { Logic.normalizeLiveName(it.name) in a.prefs.favLive }
         else a.liveChannels
     }
-    s.stageStart = (s.retryStart ?: s.incomingResume)?.takeIf { it.first == s.hero?.videoId }
-        ?.second?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-    LaunchedEffect(s.hero?.videoId) {
-        s.posSec = s.stageStart
+    LaunchedEffect(s.hero?.videoId, a.liveMode) {
+        s.posSec = 0.0
         s.durSec = 0.0
         s.isScrubbing = false
+        s.paused = false
         s.scrubValue = 0f
+        s.seekClip = null
+        s.retryStart = null
+        if (s.hero == null || a.liveMode) { s.playerStatus = ""; s.playerFailed = false }
+        if (s.hero == null || a.liveMode) s.fullscreen = false
+        s.wake()
     }
     s.heroAdvance = advance@{
         if (a.queue.isEmpty()) return@advance
@@ -1234,24 +1093,25 @@ fun HomeScreen(
     s.advancePlayer = advancePlayer@{ failed ->
         if (!failed) {
             s.retryStart = null
-            s.incomingResume = null
-            if (a.queue.size == 1) s.retry++ else s.heroAdvance()
+            if (a.category == "watched" && a.queue.size == 1) s.retry++
             return@advancePlayer true
         }
         val clip = s.hero ?: return@advancePlayer false
-        val next = s.failures.nextAfterFailure(a.queue.map { it.videoId }, s.safeIdx, clip.videoId, -1)
-        if (next < 0 || s.failures.failedCount >= 3) return@advancePlayer false
+        val next = s.failures.nextAfterFailure(a.queue.map { it.videoId }, s.safeIdx, clip.videoId, -1,
+            if (a.category == "watched") emptySet() else a.prefs.watched)
+        if (next < 0) return@advancePlayer false
         a.onHeroIdx(next)
         return@advancePlayer true
     }
     s.retryOrExpand = retryOrExpand@{
-        val clip = s.hero ?: return@retryOrExpand
+        val clip = s.hero ?: return@retryOrExpand a.onRefresh()
         if (s.playerFailed) {
             s.failures.reset()
+            s.paused = false
             s.retryStart = clip.videoId to s.posSec
             s.seekClip = null
             s.retry++
-        } else a.onPlayNewscast(s.safeIdx, s.posSec)
+        } else { s.fullscreen = true; s.wake() }
     }
     s.openLiveStage = openLive@{
         val controller = a.liveController ?: return@openLive
@@ -1272,29 +1132,14 @@ fun HomeScreen(
         if (a.heroIdx >= a.queue.size && a.queue.isNotEmpty()) a.onHeroIdx(0)
     }
     Box(Modifier.fillMaxSize().background(C01.Canvas)) {
-        Row(Modifier.fillMaxSize()) {
-            HomeSidebar(s, a)
-            Column(
-                Modifier.weight(1f).fillMaxHeight()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-            ) {
-                HomePills(s, a)
-                Row(
-                    Modifier.weight(1f).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    HomeRail(s, a)
-                    HomeStage(s, a)
-                }
-            }
-        }
+        CinematicHome(s, a)
         HomeSearch(s, a)
         if (a.liveMode && a.liveController != null && a.liveController.maximized) {
             LiveFullscreen(
                 channels = a.liveChannels,
                 prefs = a.prefs,
                 controller = a.liveController,
-                onChannels = { a.liveController.maximized = false },
+                onChannels = { a.liveController.maximized = false; s.pendingFocus = s.railFocus },
                 favoriteRevision = s.favoriteVersion,
                 onToggleFavorite = {
                     val ch = a.liveController.preview ?: return@LiveFullscreen
@@ -1310,502 +1155,14 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HomeSidebar(s: HomeState, a: HomeArgs) {
-        // ---------------- Left Slender Nav Rail (Concept 01) ----------------
-        Column(
-            Modifier.width(168.dp).fillMaxHeight()
-                .background(C01.Sidebar)
-                .padding(horizontal = 12.dp, vertical = 18.dp),
-        ) {
-            Box(
-                Modifier.padding(start = 6.dp).size(36.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF252D38)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    a.prefs.city.firstOrNull()?.uppercase() ?: "S",
-                    color = C01.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                )
-            }
-            Spacer(Modifier.height(28.dp))
-
-            SidebarNavItem(
-                icon = "⌂", label = "Home",
-                selected = (!s.searchMode && !a.liveMode && a.category == "all"),
-                focusName = "nav-home",
-                modifier = Modifier
-                    .focusRequester(s.homeNavFocus)
-                    .onFocusChanged { if (it.isFocused) s.currentFocus = "nav-home" }
-                    .focusProperties { right = s.resolveHeadFocus(); down = s.liveNavFocus },
-            ) {
-                s.searchMode = false
-                if (a.liveMode) a.onToggleLive(false)
-                a.onCategory("all")
-            }
-            Spacer(Modifier.height(4.dp))
-            SidebarNavItem(
-                icon = "▣", label = "Live TV",
-                selected = (!s.searchMode && a.liveMode),
-                focusName = "tab-live",
-                modifier = Modifier
-                    .focusRequester(s.liveNavFocus)
-                    .onFocusChanged { if (it.isFocused) s.currentFocus = "tab-live" }
-                    .focusProperties { up = s.homeNavFocus; right = s.resolveHeadFocus(); down = s.recentNavFocus },
-            ) {
-                s.searchMode = false
-                a.onToggleLive(true)
-            }
-            Spacer(Modifier.height(4.dp))
-            SidebarNavItem(
-                icon = "▷", label = "Recent",
-                selected = (!s.searchMode && !a.liveMode && a.category == "recent"),
-                focusName = "nav-recent",
-                modifier = Modifier
-                    .focusRequester(s.recentNavFocus)
-                    .onFocusChanged { if (it.isFocused) s.currentFocus = "nav-recent" }
-                    .focusProperties { up = s.liveNavFocus; right = s.resolveHeadFocus(); down = s.watchedNavFocus },
-            ) {
-                s.searchMode = false
-                if (a.liveMode) a.onToggleLive(false)
-                a.onCategory("recent")
-            }
-            Spacer(Modifier.height(4.dp))
-            SidebarNavItem(
-                icon = "☰", label = "Watched",
-                selected = (!s.searchMode && !a.liveMode && a.category == "watched"),
-                focusName = "nav-watched",
-                modifier = Modifier
-                    .focusRequester(s.watchedNavFocus)
-                    .onFocusChanged { if (it.isFocused) s.currentFocus = "nav-watched" }
-                    .focusProperties { up = s.recentNavFocus; right = s.resolveHeadFocus(); down = s.searchNavFocus },
-            ) {
-                s.searchMode = false
-                if (a.liveMode) a.onToggleLive(false)
-                a.onCategory("watched")
-            }
-            Spacer(Modifier.height(4.dp))
-            SidebarNavItem(
-                icon = "⌕", label = "Search",
-                selected = s.searchMode,
-                focusName = "nav-search",
-                modifier = Modifier
-                    .focusRequester(s.searchNavFocus)
-                    .onFocusChanged { if (it.isFocused) s.currentFocus = "nav-search" }
-                    .focusProperties { up = s.watchedNavFocus; right = s.resolveHeadFocus(); down = s.settingsNavFocus },
-            ) { s.searchMode = !s.searchMode }
-
-            Spacer(Modifier.weight(1f))
-            SidebarNavItem(
-                icon = "⚙", label = "Settings",
-                selected = false,
-                focusName = "tab-settings",
-                modifier = Modifier
-                    .focusRequester(s.settingsNavFocus)
-                    .onFocusChanged { if (it.isFocused) s.currentFocus = "tab-settings" }
-                    .focusProperties { up = s.searchNavFocus; right = s.playFocus; down = s.settingsNavFocus },
-            ) { a.onTab(Screen.SETTINGS) }
-        }
-        // Subtle vertical hairline divider (no 4-sided box around sidebar)
-        Box(Modifier.width(1.dp).fillMaxHeight().background(C01.Divider))
-}
-
-@Composable
-private fun HomePills(s: HomeState, a: HomeArgs) {
-        // Top bar: capsule pills on left, city/weather/brand on right
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LazyRow(
-                Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                item(key = "pill-live-top") {
-                    CategoryPill(
-                        label = "Live TV",
-                        selected = (!s.searchMode && a.liveMode),
-                        focusName = "category-live-pill",
-                        modifier = Modifier.focusProperties { left = s.homeNavFocus; down = s.resolveHeadFocus() },
-                    ) {
-                        s.searchMode = false
-                        a.onToggleLive(true)
-                    }
-                }
-                itemsIndexed(s.visibleCats, key = { _, it -> it.first }) { _, (id, label) ->
-                    val catReq = s.catRequesters.getOrPut(id) { FocusRequester() }
-                    DisposableEffect(id) {
-                        s.attachedCats[id] = true
-                        onDispose { s.attachedCats.remove(id) }
-                    }
-                    val isActive = !s.searchMode && !a.liveMode && id == a.category
-                    val chipLabel = when (id) {
-                        "all" -> "All"
-                        "recent" -> "Recent"
-                        "watched" -> "Watched History"
-                        else -> label
-                    }
-                    CategoryPill(
-                        label = chipLabel,
-                        selected = isActive,
-                        focusName = "category-$id",
-                        modifier = Modifier
-                            .focusRequester(catReq)
-                            .onFocusChanged {
-                                if (it.isFocused) {
-                                    s.lastFocusedCat = id
-                                    s.currentFocus = "category-$id"
-                                }
-                            }
-                            .focusProperties { down = s.resolveHeadFocus() },
-                    ) {
-                        s.searchMode = false
-                        if (a.liveMode) a.onToggleLive(false)
-                        a.onCategory(id)
-                    }
-                }
-            }
-            Spacer(Modifier.width(14.dp))
-            Text(
-                a.prefs.city.ifBlank { "" },
-                color = C01.TextSecondary, fontSize = 13.sp, maxLines = 1,
-            )
-            if (a.weather != null) {
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    "☁ ${a.weather.tempC * 9 / 5 + 32}°F",
-                    color = C01.TextPrimary, fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium, maxLines = 1,
-                )
-            }
-            Spacer(Modifier.width(14.dp))
-            Text(
-                "Sreeb",
-                color = C01.TextPrimary,
-                fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.3).sp,
-            )
-        }
-
-        if (a.loading) LinearProgressIndicator(
-            Modifier.fillMaxWidth().padding(top = 6.dp).height(2.dp),
-            color = Color.White, trackColor = C01.Divider,
-        )
-        if (a.statusMsg.isNotEmpty()) Text(
-            a.statusMsg, color = C01.TextSecondary, fontSize = 12.sp,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 4.dp),
-        )
-
-        Spacer(Modifier.height(14.dp))
-}
-
-@Composable
-private fun RowScope.HomeStage(s: HomeState, a: HomeArgs) {
-        // -------- Center Immersive Video Stage (Overlay Scrim) --------
-        var stageFocused by remember { mutableStateOf(false) }
-        val stageShape = RoundedCornerShape(14.dp)
-        Box(
-            Modifier.weight(1f).fillMaxHeight()
-                .clip(stageShape)
-                .background(Color.Black)
-                .border(
-                    width = if (stageFocused) 1.5.dp else 1.dp,
-                    color = if (stageFocused) C01.FocusRing else C01.Divider,
-                    shape = stageShape,
-                )
-                .focusRequester(s.stageFocus)
-                .onFocusChanged {
-                    stageFocused = it.isFocused
-                    if (it.isFocused) s.currentFocus = "home-stage"
-                }
-                .focusProperties {
-                    up = s.resolveCatFocus()
-                    down = s.playFocus
-                    left = s.resolveHeadFocus()
-                    right = s.stageFocus
-                }
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) {
-                    if (a.liveMode) s.openLiveStage() else s.retryOrExpand()
-                },
-        ) {
-            // Video fills the entire stage edge-to-edge
-            if (a.liveMode && a.liveController != null) {
-                if (a.liveController.preview != null && a.liveController.isPlaying && !a.liveController.maximized) {
-                    LiveSurface(a.liveController)
-                } else {
-                    InitialArt("Live TV", Modifier.fillMaxSize())
-                }
-            } else if (s.hero != null) {
-                HomePlayer(
-                    s.hero!!, a.prefs, Modifier.fillMaxSize(),
-                    appActive = a.appActive && !s.searchMode, startSeconds = s.stageStart,
-                    playbackRate = s.playbackSpeed, ccEnabled = s.ccEnabled,
-                    seekRequest = if (s.seekClip == s.hero!!.videoId) (s.seekSeq to s.seekTarget) else null,
-                    retry = s.retry,
-                    onPosition = { pSec, dSec ->
-                        if (!s.isScrubbing && pSec >= 0.0) s.posSec = pSec
-                        if (dSec > 0.0) s.durSec = dSec
-                    },
-                    onWatched = a.onClipWatched,
-                    onStatus = { status, failed ->
-                        s.playerStatus = status; s.playerFailed = failed
-                        if (status.isEmpty()) {
-                            s.failures.reset()
-                            s.incomingResume = null
-                        }
-                    },
-                    onAdvance = { s.advancePlayer(it) },
-                )
-            } else {
-                InitialArt("Sreeb", Modifier.fillMaxSize())
-            }
-
-            // Subtle top-left status pill only when live or watched
-            if (a.liveMode && a.liveController?.isPlaying == true) {
-                Text(
-                    "● LIVE",
-                    color = Color.White, fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp,
-                    modifier = Modifier.align(Alignment.TopStart)
-                        .padding(14.dp)
-                        .background(Color(0xCCE03E36), RoundedCornerShape(50))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            } else if (!a.liveMode && s.hero != null && s.hero!!.videoId in a.prefs.watched) {
-                Text(
-                    "✓ Watched",
-                    color = Color.White, fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.align(Alignment.TopStart)
-                        .padding(14.dp)
-                        .background(Color(0xAA0C1016), RoundedCornerShape(50))
-                        .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(50))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            }
-
-            // Bottom cinematic gradient scrim with overlaid title, metadata, seek bar & controls
-            Column(
-                Modifier.align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colorStops = arrayOf(
-                                0f to Color.Transparent,
-                                0.35f to Color(0xA6080B10),
-                                0.75f to Color(0xE0080B10),
-                                1f to Color(0xF5080B10),
-                            ),
-                        ),
-                    )
-                    .padding(start = 22.dp, end = 22.dp, top = 46.dp, bottom = 14.dp),
-            ) {
-                Text(
-                    if (a.liveMode) a.liveController?.preview?.name ?: "Select a live channel"
-                    else s.hero?.title ?: if (a.loading) "Fetching your clips…" else if (a.prefs.watched.isNotEmpty()) "All caught up — watched clips are in Watched" else "No clips yet — press Refresh",
-                    color = Color.White, fontSize = 22.sp, lineHeight = 27.sp,
-                    fontWeight = FontWeight.Bold, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    if (a.liveMode) {
-                        val ch = a.liveController?.preview
-                        if (ch != null) "Live  ·  ${ch.country.uppercase()}" +
-                            (if (a.liveController.muted) "  ·  Muted" else "")
-                        else "${a.liveChannels.size} channels available"
-                    } else if (s.hero != null) {
-                        val age = Logic.relativeAge(s.hero!!.publishedMs, System.currentTimeMillis())
-                        s.hero!!.sourceName +
-                            (if (age.isNotEmpty()) "  ·  $age" else "") +
-                            "  ·  ${s.safeIdx + 1} / ${a.queue.size}"
-                    } else a.diag,
-                    color = Color(0xFFD0D7E2), fontSize = 12.5.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-
-                if (!a.liveMode && s.hero != null) {
-                    if (s.playerStatus.isNotBlank()) Text(s.playerStatus,
-                        color = if (s.playerFailed) Noir.GoldLight else C01.TextSecondary,
-                        fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 5.dp))
-                    Spacer(Modifier.height(10.dp))
-                    HomeSeekBar(s.position, s.duration, s.scrubbing, s.scrub) { target ->
-                        s.seekTarget = target
-                        s.seekClip = s.hero?.videoId
-                        s.seekSeq++
-                    }
-                }
-
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OverlayIconButton(
-                            "⏮", focusName = "home-prev",
-                            modifier = Modifier
-                                .focusRequester(s.prevFocus)
-                                .onFocusChanged { if (it.isFocused) s.currentFocus = "home-prev" }
-                                .focusProperties {
-                                    up = s.stageFocus; down = s.prevFocus
-                                    left = s.resolveHeadFocus(); right = s.playFocus
-                                },
-                        ) {
-                            if (a.liveMode && a.liveController != null && a.liveChannels.isNotEmpty()) {
-                                val curIdx = a.liveChannels.indexOfFirst { it.name == a.liveController.preview?.name }
-                                val prevIdx = (curIdx - 1).mod(a.liveChannels.size)
-                                a.liveController.play(a.liveChannels[prevIdx])
-                            } else s.heroPrev()
-                        }
-                        OverlayIconButton(
-                            "▶",
-                            focusName = "home-play",
-                            modifier = Modifier
-                                .focusRequester(s.playFocus)
-                                .onFocusChanged { if (it.isFocused) s.currentFocus = "home-play" }
-                                .focusProperties {
-                                    up = s.stageFocus
-                                    down = s.playFocus
-                                    left = s.prevFocus
-                                    right = s.nextFocus
-                                },
-                        ) {
-                            if (a.liveMode) s.openLiveStage() else s.retryOrExpand()
-                        }
-                        OverlayIconButton(
-                            "⏭",
-                            focusName = "home-next",
-                            modifier = Modifier
-                                .focusRequester(s.nextFocus)
-                                .onFocusChanged { if (it.isFocused) s.currentFocus = "home-next" }
-                                .focusProperties {
-                                    up = s.stageFocus
-                                    left = s.playFocus
-                                    right = if (a.liveMode) s.refreshFocus else s.ccFocus
-                                },
-                        ) {
-                            if (a.liveMode && a.liveController != null && a.liveChannels.isNotEmpty()) {
-                                val curIdx = a.liveChannels.indexOfFirst { it.name == a.liveController.preview?.name }
-                                val nextIdx = (curIdx + 1).mod(a.liveChannels.size)
-                                a.liveController.play(a.liveChannels[nextIdx])
-                            } else s.heroAdvance()
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (!a.liveMode) {
-                            OverlayIconButton(
-                                "CC",
-                                selected = s.ccEnabled,
-                                borderedBadge = true,
-                                focusName = "home-cc",
-                                modifier = Modifier
-                                    .focusRequester(s.ccFocus)
-                                    .onFocusChanged { if (it.isFocused) s.currentFocus = "home-cc" }
-                                    .focusProperties {
-                                        up = s.stageFocus; down = s.ccFocus
-                                        left = s.nextFocus; right = s.speedFocus
-                                    },
-                            ) {
-                                s.ccEnabled = !s.ccEnabled
-                                a.prefs.ccEnabled = s.ccEnabled
-                                a.onSavePrefs()
-                            }
-                            OverlayIconButton(
-                                s.speedLabel(s.playbackSpeed),
-                                focusName = "home-speed",
-                                modifier = Modifier
-                                    .focusRequester(s.speedFocus)
-                                    .onFocusChanged { if (it.isFocused) s.currentFocus = "home-speed" }
-                                    .focusProperties {
-                                        up = s.stageFocus; down = s.speedFocus
-                                        left = s.ccFocus; right = s.refreshFocus
-                                    },
-                            ) {
-                                val nIdx = (s.speedOptions.indexOf(s.playbackSpeed) + 1) % s.speedOptions.size
-                                s.playbackSpeed = s.speedOptions[nIdx]
-                                a.prefs.playbackSpeed = s.playbackSpeed
-                                a.onSavePrefs()
-                            }
-                        }
-                        OverlayIconButton(
-                            "⟳",
-                            focusName = "home-refresh",
-                            modifier = Modifier
-                                .focusRequester(s.refreshFocus)
-                                .onFocusChanged { if (it.isFocused) s.currentFocus = "home-refresh" }
-                                .focusProperties {
-                                    up = s.stageFocus; down = s.refreshFocus
-                                    left = if (a.liveMode) s.nextFocus else s.speedFocus
-                                    right = s.fullscreenFocus
-                                },
-                        ) { a.onRefresh() }
-                        OverlayIconButton(
-                            "⛶", focusName = "home-fullscreen",
-                            modifier = Modifier
-                                .focusRequester(s.fullscreenFocus)
-                                .onFocusChanged { if (it.isFocused) s.currentFocus = "home-fullscreen" }
-                                .focusProperties {
-                                    up = s.stageFocus; down = s.fullscreenFocus
-                                    left = s.refreshFocus; right = s.fullscreenFocus
-                                },
-                        ) {
-                            if (a.liveMode) s.openLiveStage()
-                            else if (s.hero != null) a.onPlayNewscast(s.safeIdx, s.posSec)
-                        }
-                    }
-                }
-            }
-        }
-}
-
-@Composable
-private fun HomeRail(s: HomeState, a: HomeArgs) {
-        // -------- Right Vertical Headline / Up Next / Channel Card Rail --------
+internal fun HomeRail(s: HomeState, a: HomeArgs) {
+        // Left rail. Its tabs remain reachable even when there are no results.
         if (a.liveMode) {
-            Column(Modifier.width(262.dp).fillMaxHeight()) {
+            Column(Modifier.width(254.dp).fillMaxHeight()) {
                 val favCount = remember(a.liveChannels, a.prefs.favLive.size) {
                     a.liveChannels.count { Logic.normalizeLiveName(it.name) in a.prefs.favLive }
                 }
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "All (${a.liveChannels.size})",
-                        color = if (!s.liveFavOnly) C01.TextPrimary else C01.TextDim,
-                        fontSize = 12.sp,
-                        fontWeight = if (!s.liveFavOnly) FontWeight.SemiBold else FontWeight.Medium,
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { s.liveFavOnly = false },
-                    )
-                    Text(
-                        "★ Favorites ($favCount)",
-                        color = if (s.liveFavOnly) C01.TextPrimary else C01.TextDim,
-                        fontSize = 12.sp,
-                        fontWeight = if (s.liveFavOnly) FontWeight.SemiBold else FontWeight.Medium,
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { s.liveFavOnly = true },
-                    )
-                }
+                RailTabs(s, a, "All (${a.liveChannels.size})", "★ Favorites ($favCount)")
                 if (s.liveFavOnly && s.displayedLiveChannels.isEmpty()) {
                     Box(
                         Modifier.weight(1f).fillMaxWidth()
@@ -1833,11 +1190,18 @@ private fun HomeRail(s: HomeState, a: HomeArgs) {
                                 Modifier.fillMaxWidth().height(84.dp)
                                     .focusProperties {
                                         left = s.homeNavFocus; right = s.stageFocus
-                                        if (chIdx == 0) up = s.resolveCatFocus()
+                                        if (chIdx == 0) up = s.railFocus
                                     },
                                 active = isActiveCh,
                                 focusName = "live-ch-$chIdx",
-                                onClick = { a.liveController?.play(ch) },
+                                onFocus = { if (it) {
+                                    s.currentFocus = "live-ch-$chIdx"
+                                    a.liveController?.focusedChannel = ch
+                                } },
+                                onClick = {
+                                    if (isActiveCh && a.liveController?.isPlaying == true) s.openLiveStage()
+                                    else a.onTune(ch)
+                                },
                             ) {
                                 Row(
                                     Modifier.fillMaxSize().padding(9.dp),
@@ -1871,33 +1235,8 @@ private fun HomeRail(s: HomeState, a: HomeArgs) {
                 }
             }
         } else {
-            Column(Modifier.width(262.dp).fillMaxHeight()) {
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "Headlines",
-                        color = if (s.rightRailTab == "headlines") C01.TextPrimary else C01.TextDim,
-                        fontSize = 12.sp,
-                        fontWeight = if (s.rightRailTab == "headlines") FontWeight.SemiBold else FontWeight.Medium,
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { s.rightRailTab = "headlines" },
-                    )
-                    Text(
-                        "Up Next (${a.queue.size})",
-                        color = if (s.rightRailTab == "upnext") C01.TextPrimary else C01.TextDim,
-                        fontSize = 12.sp,
-                        fontWeight = if (s.rightRailTab == "upnext") FontWeight.SemiBold else FontWeight.Medium,
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { s.rightRailTab = "upnext" },
-                    )
-                }
+            Column(Modifier.width(254.dp).fillMaxHeight()) {
+                RailTabs(s, a, "Headlines", "Up Next (${a.queue.size})")
                 if (s.rightRailTab == "upnext") {
                     LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
@@ -1909,7 +1248,7 @@ private fun HomeRail(s: HomeState, a: HomeArgs) {
                                 a.category == "watched" || i == s.safeIdx ||
                                     c.videoId !in a.prefs.watched
                             },
-                            key = { _, iv -> "${iv.value.videoId}_${iv.index}" },
+                            key = { _, iv -> iv.value.videoId },
                         ) { _, iv ->
                             val idx = iv.index; val c = iv.value
                             val isCurrent = idx == s.safeIdx
@@ -1919,9 +1258,10 @@ private fun HomeRail(s: HomeState, a: HomeArgs) {
                                 Modifier.fillMaxWidth().height(78.dp)
                                     .focusProperties {
                                         left = s.homeNavFocus; right = s.stageFocus
-                                        if (idx == 0) up = s.resolveCatFocus()
+                                        if (idx == 0) up = s.railFocus
                                     },
                                 active = isCurrent,
+                                onFocus = { if (it) s.currentFocus = "upnext-$idx" },
                                 focusName = "upnext-$idx",
                                 onClick = { a.onHeroIdx(idx) },
                             ) {
@@ -2000,25 +1340,21 @@ private fun HomeRail(s: HomeState, a: HomeArgs) {
                         }
                         itemsIndexed(
                             s.visibleHeadlines,
-                            key = { idx, h -> "${Logic.headlineKey(h)}_$idx" },
+                            key = { _, h -> Logic.headlineKey(h) },
                         ) { idx, h ->
                             val headReq = s.headRequesters.getOrPut(idx) { FocusRequester() }
                             DisposableEffect(idx) {
                                 s.attachedHeads[idx] = true
                                 onDispose { s.attachedHeads.remove(idx) }
                             }
-                            val isPlayingHeadline =
-                                (a.playingHeadlineKey.isNotBlank() &&
-                                    Logic.headlineKey(h) == a.playingHeadlineKey) ||
-                                (s.hero != null &&
-                                    a.headlineMatches[Logic.headlineKey(h)]?.clip?.videoId == s.hero!!.videoId)
-                            val age = Logic.relativeAge(h.publishedMs, System.currentTimeMillis())
+                            val match = a.headlineMatches[Logic.headlineKey(h)]
+                            val isPlayingHeadline = match != null && match.clip.videoId == s.hero?.videoId
                             FeedCard(
-                                Modifier.fillMaxWidth().height(78.dp)
+                                Modifier.fillMaxWidth().height(70.dp)
                                     .focusRequester(headReq)
                                     .focusProperties {
                                         left = s.homeNavFocus; right = s.stageFocus
-                                        if (idx == 0) up = s.resolveCatFocus()
+                                        if (idx == 0) up = s.railFocus
                                     },
                                 active = isPlayingHeadline,
                                 focusName = "headline-$idx",
@@ -2036,49 +1372,14 @@ private fun HomeRail(s: HomeState, a: HomeArgs) {
                                     val isDoubleClick = (key == s.lastHeadlineClickKey && now - s.lastHeadlineClickMs < 650L)
                                     s.lastHeadlineClickKey = key
                                     s.lastHeadlineClickMs = now
-                                    if (isDoubleClick && s.hero != null) {
-                                        a.onPlayNewscast(s.safeIdx, s.posSec)
+                                    if (isDoubleClick && isPlayingHeadline) {
+                                        s.retryOrExpand()
                                     } else {
                                         a.onHeadline(h)
                                     }
                                 },
                             ) {
-                                Row(
-                                    Modifier.fillMaxSize().padding(9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(Modifier.weight(1f).fillMaxHeight().padding(end = 12.dp)) {
-                                        val hMatch = a.headlineMatches[Logic.headlineKey(h)]
-                                        Text(
-                                            (if (isPlayingHeadline) "▶ Playing  ·  "
-                                             else "▶ Video  ·  ") + h.source,
-                                            color = C01.TextSecondary,
-                                            fontSize = 11.sp, fontWeight = FontWeight.Medium,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(
-                                            h.title, color = C01.TextPrimary, fontSize = 11.5.sp,
-                                            lineHeight = 14.5.sp, fontWeight = FontWeight.SemiBold,
-                                            maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Spacer(Modifier.weight(1f))
-                                        if (age.isNotEmpty()) {
-                                            Text(age, color = C01.TextDim, fontSize = 11.sp, maxLines = 1)
-                                        }
-                                    }
-                                    Box(
-                                        Modifier.width(64.dp).height(52.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(C01.Canvas),
-                                    ) {
-                                        if (h.thumb.isNotBlank()) {
-                                            NetImage(h.thumb, Modifier.fillMaxSize())
-                                        } else {
-                                            InitialArt(h.source, Modifier.fillMaxSize())
-                                        }
-                                    }
-                                }
+                                StoryRow(h, match?.clip, isPlayingHeadline)
                             }
                         }
                     }
@@ -2095,17 +1396,18 @@ private fun HomeSearch(s: HomeState, a: HomeArgs) {
             val clipPool = a.allClips.ifEmpty { a.queue }
             val matches by produceState(HomeSearchResults(), q, a.liveChannels, clipPool, a.headlines) {
                 if (q.isNotEmpty()) delay(120)
+                val snapshot = a.prefs.snapshot()
                 value = withContext(Dispatchers.Default) {
                     HomeSearchResults(
                         a.liveChannels.asSequence().filter { q.isEmpty() ||
                             it.name.contains(q, true) || it.country.contains(q, true) }
                             .take(if (q.isEmpty()) 10 else 20).toList(),
                         clipPool.asSequence().filter {
-                            it.videoId !in a.prefs.watched &&
+                            it.videoId !in snapshot.watched && Logic.isEligibleSource(it.sourceId, snapshot) &&
                             (q.isEmpty() ||
                             it.title.contains(q, true) || it.sourceName.contains(q, true)) }
                             .take(if (q.isEmpty()) 12 else 30).toList(),
-                        a.headlines.asSequence().filter { q.isEmpty() ||
+                        a.headlines.asSequence().filter { a.headlineMatches[Logic.headlineKey(it)]?.clip?.videoId !in snapshot.watched }.filter { q.isEmpty() ||
                             it.title.contains(q, true) || it.source.contains(q, true) }
                             .take(if (q.isEmpty()) 12 else 30).toList(),
                         query = q,
@@ -2116,7 +1418,6 @@ private fun HomeSearch(s: HomeState, a: HomeArgs) {
                 matches.takeIf { it.query == q } ?: HomeSearchResults()
             Box(
                 Modifier.fillMaxSize()
-                    .padding(start = 169.dp)
                     .background(Color(0xF50C1016))
                     .padding(22.dp),
             ) {
@@ -2150,6 +1451,7 @@ private fun HomeSearch(s: HomeState, a: HomeArgs) {
                         }
                         CategoryPill("✕ Close", selected = false, focusName = "search-close") {
                             s.searchMode = false
+                            s.pendingFocus = s.searchNavFocus
                         }
                     }
                     Spacer(Modifier.height(16.dp))
@@ -2172,8 +1474,8 @@ private fun HomeSearch(s: HomeState, a: HomeArgs) {
                                     Modifier.fillMaxWidth().height(68.dp),
                                     onClick = {
                                         s.searchMode = false
-                                        a.liveController?.play(ch)
-                                        a.onToggleLive(true)
+                                        s.pendingFocus = s.stageFocus
+                                        a.onTune(ch)
                                     },
                                 ) {
                                     Row(
@@ -2204,6 +1506,7 @@ private fun HomeSearch(s: HomeState, a: HomeArgs) {
                                     Modifier.fillMaxWidth().height(72.dp),
                                     onClick = {
                                         s.searchMode = false
+                                        s.pendingFocus = s.playFocus
                                         a.onPlayClip(c)
                                     },
                                 ) {
@@ -2238,6 +1541,7 @@ private fun HomeSearch(s: HomeState, a: HomeArgs) {
                                     Modifier.fillMaxWidth().height(72.dp),
                                     onClick = {
                                         s.searchMode = false
+                                        s.pendingFocus = s.playFocus
                                         a.onHeadline(h)
                                     },
                                 ) {
@@ -2851,7 +2155,7 @@ fun SettingsScreen(
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.25 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.26 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. Account optional; session stays on this TV.",
@@ -2918,7 +2222,7 @@ internal fun HomeSeekBar(position: MutableDoubleState, duration: DoubleState,
                     activeTrackColor = Color.Transparent,
                     inactiveTrackColor = Color.Transparent,
                 ),
-                modifier = Modifier.fillMaxWidth().height(20.dp),
+                modifier = Modifier.fillMaxWidth().height(20.dp).focusProperties { canFocus = false },
             )
             Box(
                 Modifier.fillMaxWidth().height(3.dp)
@@ -2927,7 +2231,7 @@ internal fun HomeSeekBar(position: MutableDoubleState, duration: DoubleState,
             ) {
                 Box(
                     Modifier.fillMaxWidth(frac).fillMaxHeight()
-                        .background(Color.White),
+                        .background(C01.FocusRing),
                 )
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

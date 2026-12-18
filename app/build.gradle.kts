@@ -32,8 +32,8 @@ android {
         applicationId = "com.mizan.sreebnews"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "1.25"
+        versionCode = 27
+        versionName = "1.26"
         ndk {
             abiFilters += targetAbis.get().split(',').map(String::trim)
         }
@@ -105,7 +105,11 @@ dependencies {
     // when present at the same version; clean checkouts use Maven.
     val localVlc = file("libs/libvlc-all-3.7.6.aar")
     if (localVlc.isFile) implementation(files(localVlc))
-    else implementation("org.videolan.android:libvlc-all:3.7.6")
+    else implementation("org.videolan.android:libvlc-all:3.7.6") {
+        // Match the offline build. The published POM pulls stdlib 2.2.10,
+        // whose metadata cannot be read by this Kotlin 1.9.24 compiler.
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+    }
     // Flat-file JUnit: offline cache lacks junit metadata descriptors.
     // SHA-256: junit-4.13.2.jar 8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3
     //           hamcrest-core-1.3.jar 66fdef91e9739348df7a096aa384a5685f4e875584cce89386a7a47251c4d8e9

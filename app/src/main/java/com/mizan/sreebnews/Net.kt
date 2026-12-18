@@ -94,7 +94,7 @@ object Net {
         withContext(Dispatchers.IO) {
             var c: HttpURLConnection? = null
             try {
-                c = openHttpsResponse(url, timeoutMs, "SreebNews/1.25 (Android TV)") ?: return@withContext null
+                c = openHttpsResponse(url, timeoutMs, "SreebNews/1.26 (Android TV)") ?: return@withContext null
                 c.inputStream.bufferedReader(Charsets.UTF_8).use { NetLimits.text(it, maxChars) }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { null }
@@ -223,19 +223,32 @@ object Repository {
 
     suspend fun loadClips(
         ctx: Context, prefs: UserPrefs, report: FetchReport, force: Boolean = false,
+        onFirstBatch: suspend (List<Clip>) -> Unit = {},
     ): Map<String, List<Clip>> = coroutineScope {
         val t0 = System.currentTimeMillis()
         val active = activeSources(prefs)
         // Bounded concurrency: leaves bandwidth for the Hero WebView + RSS.
         val gate = Semaphore(6)
-        val results = active.map { src ->
+        // Publish the first usable feeds without waiting for slow broadcasters.
+        val first = kotlinx.coroutines.channels.Channel<List<Clip>>(active.size.coerceAtLeast(1))
+        val requests = active.map { src ->
             async(Dispatchers.IO) {
                 gate.withPermit {
                     val (clips, cached) = clipsForSource(ctx, src, force)
+                    first.send(clips)
                     Triple(src.id, clips, cached)
                 }
             }
-        }.awaitAll()
+        }
+        val partial = mutableListOf<Clip>()
+        for (i in active.indices) {
+            partial.addAll(first.receive())
+            if (partial.isNotEmpty() && (i >= 1 || active.size == 1)) {
+                onFirstBatch(partial.toList())
+                break
+            }
+        }
+        val results = requests.awaitAll()
         val map = LinkedHashMap<String, List<Clip>>()
         for ((id, clips, cached) in results) {
             if (clips.isNotEmpty()) {
@@ -685,15 +698,9 @@ object PrefsStore {
     @Synchronized
     fun save(ctx: Context, p: UserPrefs) {
         val watchedOrderCapped = p.watchedOrder.takeLast(800)
-        val watchedSet = if (p.watched.size > 800 && watchedOrderCapped.isNotEmpty()) {
-            val recent = watchedOrderCapped.toHashSet()
-            p.watched.filterTo(HashSet()) { it in recent }
-                .ifEmpty { p.watched.toList().takeLast(800).toHashSet() }
-        } else if (p.watched.size > 800) {
-            p.watched.toList().takeLast(800).toHashSet()
-        } else {
-            HashSet(p.watched)
-        }
+        // Only the ordering hint is bounded. Pruning membership would put
+        // previously watched videos back into search and the newscast.
+        val watchedSet = p.watchedMembership()
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
             .putBoolean("setupDone", p.setupDone)
             .putBoolean("setupSkipped", p.setupSkipped)

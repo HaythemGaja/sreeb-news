@@ -312,6 +312,7 @@ class LiveController(private val ctx: Context) {
             return
         }
         focusedChannel = target
+        Toast.makeText(ctx, "Last channel · ${target.name}", Toast.LENGTH_SHORT).show()
         showOverlay = true
         play(target)
     }

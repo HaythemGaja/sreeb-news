@@ -6,3 +6,10 @@ local.properties
 *.keystore
 app/libs/*.aar
 keystore.properties
+
+*.jks
+*.p12
+*.aab
+*.aar
+*.idsig
+.env

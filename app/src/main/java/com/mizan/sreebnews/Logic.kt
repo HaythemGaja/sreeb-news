@@ -1373,14 +1373,15 @@ object Logic {
         }
         fun reset() { failed.clear() }
         /** Index to move to after [failedId] failed at [current], or -1 if all failed. */
-        fun nextAfterFailure(ids: List<String>, current: Int, failedId: String, code: Int): Int {
+        fun nextAfterFailure(ids: List<String>, current: Int, failedId: String, code: Int,
+                             watched: Set<String> = emptySet()): Int {
             lastErrorCode = code
             if (ids.isEmpty()) return -1
             failed.add(failedId)
             if (ids.distinct().all { it in failed }) return -1
             for (step in 1..ids.size) {
                 val idx = (current + step).mod(ids.size)
-                if (ids[idx] !in failed) return idx
+                if (ids[idx] !in failed && ids[idx] !in watched) return idx
             }
             return -1
         }
@@ -1431,33 +1432,9 @@ object Logic {
         return if (m != null && m.exact) m else null
     }
 
-    private fun exactEntries(headlines: List<Headline>, clips: List<Clip>,
-                             prefs: UserPrefs, category: String) =
-        headlines.mapNotNull { h ->
-            matchHeadlineForRail(h, clips, prefs, category)
-                ?.let { HeadlineRailEntry(h, it) }
-        }
-
-    /** Exact-video rail; zero exact in a category falls back to
-     *  exact-video All headlines, labeled; zero everywhere = honest
-     *  empty notice. */
     fun headlineRailEntries(headlines: List<Headline>, clips: List<Clip>,
-                            prefs: UserPrefs, category: String):
-        Pair<List<HeadlineRailEntry>, HeadlineRail> {
-        if (headlines.isEmpty()) return emptyList<HeadlineRailEntry>() to
-            HeadlineRail(emptyList(), 0, false,
-                "No headlines yet — Refresh to load.")
-        val matched = filterHeadlines(headlines, prefs, category)
-        val entries = exactEntries(matched, clips, prefs, category)
-        if (entries.isNotEmpty() || category == "all")
-            return entries to HeadlineRail(entries.map { it.headline },
-                entries.size, false,
-                if (entries.isEmpty())
-                    "No headlines with video yet — Refresh to load." else "")
-        val all = exactEntries(headlines, clips, prefs, "all")
-        return all to HeadlineRail(all.map { it.headline }, 0, true,
-            "No ${categoryLabel(category)} headlines with video — showing All")
-    }
+                            prefs: UserPrefs, category: String) =
+        VideoHeadlines(headlines, clips, prefs, category == "watched").rail(category)
 
     /** Next unwatched index stepping [direction] from [current]
      *  (wrap); -1 when every queued clip is watched. */
