@@ -5,6 +5,7 @@ import android.util.Log
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -68,12 +69,16 @@ object Noir {
     val Glass = Color.White.copy(alpha = 0.08f)
     val GlassHigh = Color.White.copy(alpha = 0.14f)
     val GlassEdge = Color.White.copy(alpha = 0.32f)
+    val GlassSmoke = Color(0xB40E0E10)
+    val GlassSheen = Color(0x47FFFFFF)
+    val Hairline = Color(0x2EFFFFFF)
     val Smoke = Color(0xFF0B0B0D).copy(alpha = 0.55f)
     val CardRadius = 14.dp
     val PanelRadius = 15.dp
     val ButtonRadius = 4.dp
     val Margin = 43.dp
     val Serif = FontFamily.Serif
+    val EaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 }
 
 /** Gold rule before a heading, Fanous style. */
@@ -88,21 +93,108 @@ fun SectionHeading(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Focus treatment: Fanous gold double frame + top sheen + 1.04x grow, zero layout shift. */
+/**
+ * Fanous TV DoubleFrameDrawable.java (#102) ported to Compose:
+ * two concentric gold rounded strokes (wide 1.6dp outer, fine 1dp inner
+ * inset by 3.5dp) with adjusted inner corner radius.
+ */
+fun Modifier.fanousDoubleFrame(
+    focused: Boolean,
+    radius: androidx.compose.ui.unit.Dp = 10.dp,
+    color: Color = Noir.Gold,
+    innerColor: Color = Noir.GoldLight,
+): Modifier = if (!focused) this else this.drawWithContent {
+    drawContent()
+    val r = radius.toPx()
+    val outerW = maxOf(1f, 1.6.dp.toPx())
+    val innerW = maxOf(1f, 1.dp.toPx())
+    val inset = 3.5.dp.toPx()
+    drawRoundRect(
+        color = color,
+        style = Stroke(width = outerW),
+        cornerRadius = CornerRadius(r, r),
+    )
+    if (size.width > inset * 2 && size.height > inset * 2) {
+        val innerR = maxOf(1f, r - inset)
+        drawRoundRect(
+            color = innerColor,
+            topLeft = Offset(inset, inset),
+            size = Size(size.width - inset * 2, size.height - inset * 2),
+            style = Stroke(width = innerW),
+            cornerRadius = CornerRadius(innerR, innerR),
+        )
+    }
+}
+
+/**
+ * Fanous TV Frost.java (plate / topEdge / sheen) + GlassKit.java (panel)
+ * ported to Compose: dark smoke fill, translucent vertical glass gradient,
+ * fine hairline border, and fading top-edge specular highlight.
+ */
+fun Modifier.frostSurface(
+    radius: androidx.compose.ui.unit.Dp = Noir.PanelRadius,
+    focused: Boolean = false,
+    baseColor: Color = Noir.GlassSmoke,
+): Modifier {
+    val shape = RoundedCornerShape(radius)
+    return this
+        .clip(shape)
+        .background(baseColor)
+        .drawWithContent {
+            val r = radius.toPx()
+            val topAlpha = if (focused) 0.18f else 0.08f
+            val botAlpha = if (focused) 0.06f else 0.02f
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = topAlpha),
+                        Color.White.copy(alpha = botAlpha),
+                    )
+                ),
+                cornerRadius = CornerRadius(r, r),
+            )
+            drawContent()
+            // Top-edge glass specular highlight (Frost.topEdge)
+            val edgeAlpha = if (focused) 0.90f else 0.30f
+            val fadeEnd = maxOf(r, 2.dp.toPx())
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = edgeAlpha), Color.Transparent),
+                    startY = 0f,
+                    endY = fadeEnd,
+                ),
+                style = Stroke(width = maxOf(1f, 1.dp.toPx())),
+                cornerRadius = CornerRadius(r, r),
+            )
+            // Hairline border (GlassKit neonGlass)
+            drawRoundRect(
+                color = if (focused) Color.White.copy(alpha = 0.60f) else Noir.Hairline,
+                style = Stroke(width = maxOf(1f, (if (focused) 1.5f else 1f).dp.toPx())),
+                cornerRadius = CornerRadius(r, r),
+            )
+        }
+}
+
+/** Focus treatment: Fanous gold double frame + Frost top sheen + 1.04x grow, zero layout shift. */
 @Composable
 fun Modifier.fanousFocus(focused: Boolean, radius: androidx.compose.ui.unit.Dp): Modifier {
-    val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "focusScale")
+    val scale by animateFloatAsState(
+        if (focused) 1.04f else 1f,
+        animationSpec = tween(durationMillis = 180, easing = Noir.EaseOut),
+        label = "focusScale",
+    )
     var m = this.graphicsLayer(scaleX = scale, scaleY = scale)
     if (focused) {
         m = m.drawWithContent {
             drawContent()
             val r = radius.toPx()
             val outerPad = 3.dp.toPx()
-            val outerW = 2.dp.toPx()
-            val innerW = 1.dp.toPx()
+            val outerW = maxOf(1f, 1.6.dp.toPx())
+            val innerW = maxOf(1f, 1.dp.toPx())
+            // Frost.sheen: pale glass shine fading down from the top
             drawRoundRect(
                 brush = Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.16f), Color.Transparent),
+                    listOf(Color.White.copy(alpha = 0.22f), Color.Transparent),
                     startY = 0f,
                     endY = size.height * 0.45f,
                 ),

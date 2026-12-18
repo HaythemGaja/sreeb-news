@@ -53,6 +53,7 @@ object KeyBus {
     var liveHandler: ((Int) -> Boolean)? = null
     /** v1.11 mini-player controls, active only in mini control mode. */
     var miniHandler: ((Int) -> Boolean)? = null
+    var miniToggle: (() -> Unit)? = null
     var miniControlsOff: (() -> Unit)? = null
     /** Repeat count of the current ACTION_DOWN (long-press detection). */
     var repeatCount: Int = 0
@@ -91,6 +92,10 @@ class MainActivity : ComponentActivity() {
             KeyBus.repeatCount = event.repeatCount
             val mh = KeyBus.miniHandler
             if (mh != null && mh(event.keyCode)) return true
+            if (event.keyCode == KeyEvent.KEYCODE_MENU) {
+                val mt = KeyBus.miniToggle
+                if (mt != null) { mt(); return true }
+            }
             val h = KeyBus.handler
             if (h != null && h(event.keyCode)) return true
             val lh = KeyBus.liveHandler
@@ -139,12 +144,15 @@ fun SreebApp(appActive: Boolean = true) {
     val fallbackPool = if (allClips.isEmpty()) queue else emptyList()
     LaunchedEffect(allClips, fallbackPool, sourcePrefsVersion) {
         val pool = allClips.ifEmpty { fallbackPool }
-        if (pool.isNotEmpty()) counts = withContext(Dispatchers.Default) {
-            val t0 = System.currentTimeMillis()
-            val c = Logic.categoryCounts(pool, prefs)
-            Perf.log("category-counts", System.currentTimeMillis() - t0,
-                "pool=${pool.size}")
-            c
+        if (pool.isNotEmpty()) {
+            val prefsSnap = prefs.snapshot()
+            counts = withContext(Dispatchers.Default) {
+                val t0 = System.currentTimeMillis()
+                val c = Logic.categoryCounts(pool, prefsSnap)
+                Perf.log("category-counts", System.currentTimeMillis() - t0,
+                    "pool=${pool.size}")
+                c
+            }
         }
     }
     var heroIdx by remember { mutableIntStateOf(0) }
@@ -198,9 +206,10 @@ fun SreebApp(appActive: Boolean = true) {
         val pool = allClips
         if (pool.isEmpty()) return
         val cat = category
+        val prefsSnap = prefs.snapshot()
         scope.launch {
             val rebuilt = withContext(Dispatchers.Default) {
-                Logic.categoryQueue(pool, prefs, cat, System.currentTimeMillis())
+                Logic.categoryQueue(pool, prefsSnap, cat, System.currentTimeMillis())
             }
             if (category == cat) {
                 queue = rebuilt
@@ -215,9 +224,10 @@ fun SreebApp(appActive: Boolean = true) {
         if (pool.isEmpty()) return
         val current = queue
         val cat = category
+        val prefsSnap = prefs.snapshot()
         val merged = withContext(Dispatchers.Default) {
             val t0 = System.currentTimeMillis()
-            val fresh = Logic.categoryQueue(pool, prefs, cat,
+            val fresh = Logic.categoryQueue(pool, prefsSnap, cat,
                 System.currentTimeMillis())
             val out = if (current.isEmpty()) fresh
             else {
@@ -234,8 +244,9 @@ fun SreebApp(appActive: Boolean = true) {
             queue = merged
         } else {
             val activeCat = category
+            val activeSnap = prefs.snapshot()
             val rebuilt = withContext(Dispatchers.Default) {
-                Logic.categoryQueue(pool, prefs, activeCat, System.currentTimeMillis())
+                Logic.categoryQueue(pool, activeSnap, activeCat, System.currentTimeMillis())
             }
             if (category == activeCat) queue = rebuilt
         }
@@ -246,12 +257,13 @@ fun SreebApp(appActive: Boolean = true) {
         prefs.category = id
         save()
         val pool = allClips.ifEmpty { queue }
+        val prefsSnap = prefs.snapshot()
         // v1.9: queue rebuild (classify+sort over full pool) on
         // Default; v1.8 ran it on Main in the click handler -> ANR.
         scope.launch {
             val rebuilt = withContext(Dispatchers.Default) {
                 val t0 = System.currentTimeMillis()
-                val q = Logic.categoryQueue(pool, prefs, id,
+                val q = Logic.categoryQueue(pool, prefsSnap, id,
                     System.currentTimeMillis())
                 Perf.log("category-rebuild",
                     System.currentTimeMillis() - t0,
@@ -425,12 +437,13 @@ fun SreebApp(appActive: Boolean = true) {
         val pool = allClips.ifEmpty { queue }
         val current = queue
         val cat = category
+        val prefsSnap = prefs.snapshot()
         // v1.9: refill classify/sort on Default (was Main, called
         // from player advance + hero advance key paths).
         scope.launch {
             val more = withContext(Dispatchers.Default) {
                 val t0 = System.currentTimeMillis()
-                val m = Logic.categoryQueue(pool, prefs, cat,
+                val m = Logic.categoryQueue(pool, prefsSnap, cat,
                     System.currentTimeMillis(), limit = 60,
                     excludeIds = current.map { it.videoId }.toSet())
                 Perf.log("refill-rebuild",
@@ -438,7 +451,11 @@ fun SreebApp(appActive: Boolean = true) {
                     "category=$cat added=${m.size}")
                 m
             }
-            if (category == cat && more.isNotEmpty()) queue = queue + more
+            if (category == cat && more.isNotEmpty()) {
+                val existing = queue.mapTo(HashSet()) { it.videoId }
+                val unique = more.filter { it.videoId !in existing }
+                if (unique.isNotEmpty()) queue = queue + unique
+            }
             android.util.Log.i("SreebPlayer",
                 "refill category=$cat added=${more.size} " +
                     "queue=${queue.size}")
@@ -703,13 +720,8 @@ fun SreebApp(appActive: Boolean = true) {
                 }
                 DisposableEffect(miniControls) {
                     if (!miniControls) {
-                        val prev = KeyBus.handler
-                        KeyBus.handler = { code ->
-                            if (code == KeyEvent.KEYCODE_MENU) {
-                                miniControls = true; true
-                            } else prev?.invoke(code) ?: false
-                        }
-                        onDispose { KeyBus.handler = prev }
+                        KeyBus.miniToggle = { miniControls = true }
+                        onDispose { KeyBus.miniToggle = null }
                     } else onDispose { }
                 }
                 Box(Modifier.fillMaxSize().padding(18.dp),
@@ -994,7 +1006,7 @@ fun HomeScreen(
                 NetImage(nxt.thumb, Modifier.size(1.dp))
         }
         if (hero != null) {
-            NetImage(hero.thumb, Modifier.fillMaxSize())
+            BlurredBackdropImage(hero.thumb, Modifier.fillMaxSize())
             Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
                 listOf(Color(0xF20E0C0B), Color(0xB30E0C0B), Color(0x660E0C0B)))))
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
@@ -1057,9 +1069,11 @@ fun HomeScreen(
             Row(Modifier.fillMaxWidth().heightIn(min = 198.dp).padding(top = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1.15f)) {
-                    Text("MY NEWSCAST · ${Logic.categoryLabel(category).uppercase()} ∞", color = Noir.Gold,
+                    val eyebrow = "MY NEWSCAST · ${Logic.categoryLabel(category).uppercase()} ∞"
+                    Text(eyebrow, color = Noir.Gold,
                         fontSize = 12.sp, lineHeight = 16.sp,
-                        fontWeight = FontWeight.SemiBold, letterSpacing = 3.sp)
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = Logic.spacedFor(eyebrow, 3f).sp)
                     Spacer(Modifier.height(4.dp))
                     // Reserved space with generous line height so title,
                     // meta, and buttons never clip or squeeze each other.
@@ -1072,10 +1086,12 @@ fun HomeScreen(
                         modifier = Modifier.heightIn(min = 62.dp),
                     )
                     Text(
-                        if (hero != null)
-                            "${hero.sourceName}  ·  clip ${safeIdx + 1} of " +
-                                "${queue.size} ∞  ·  preview muted, OK for sound"
-                        else "",
+                        if (hero != null) {
+                            val age = Logic.relativeAge(hero.publishedMs, System.currentTimeMillis())
+                            hero.sourceName +
+                                (if (age.isNotEmpty()) "  ·  $age" else "") +
+                                "  ·  clip ${safeIdx + 1} of ${queue.size} ∞  ·  preview muted, OK for sound"
+                        } else "",
                         color = Noir.IvorySoft, fontSize = 15.sp, lineHeight = 20.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 4.dp))
@@ -1291,9 +1307,7 @@ fun HomeScreen(
             if (headlines.isNotEmpty()) {
                 val h = headlines[tick % headlines.size]
                 Row(Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(Noir.ButtonRadius))
-                    .background(Noir.Smoke)
-                    .border(1.dp, Noir.Line, RoundedCornerShape(Noir.ButtonRadius))
+                    .frostSurface(Noir.ButtonRadius, baseColor = Noir.Smoke)
                     .padding(horizontal = 14.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.width(22.dp).height(2.dp)
@@ -1673,8 +1687,7 @@ fun SourcesList(prefs: UserPrefs, modifier: Modifier = Modifier,
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(Noir.ButtonRadius))
-                        .background(Noir.Glass)
+                        .frostSurface(Noir.ButtonRadius)
                         .padding(horizontal = 14.dp, vertical = 5.dp),
                 ) {
                     Text(
@@ -1782,8 +1795,7 @@ fun SettingsScreen(
             }
             itemsIndexed(setupStepNames) { idx, name ->
                 Row(Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(Noir.ButtonRadius))
-                    .background(Noir.Glass)
+                    .frostSurface(Noir.ButtonRadius)
                     .padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text(name, color = Noir.Ivory, fontSize = 16.sp,
@@ -1832,7 +1844,7 @@ fun SettingsScreen(
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.12 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.14 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. No account, nothing leaves this TV.",
@@ -1882,7 +1894,7 @@ fun HeadlineScreen(headline: Headline?, onBack: () -> Unit,
                     Column(Modifier.weight(1.2f)) {
                         Text(headline.source.uppercase(), color = Noir.Gold,
                             fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 3.sp)
+                            letterSpacing = Logic.spacedFor(headline.source, 3f).sp)
                         Spacer(Modifier.height(10.dp))
                         Text(headline.title, fontFamily = Noir.Serif,
                             fontSize = 32.sp, fontWeight = FontWeight.SemiBold,

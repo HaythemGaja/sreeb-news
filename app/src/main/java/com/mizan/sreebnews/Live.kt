@@ -65,7 +65,11 @@ import org.videolan.libvlc.MediaPlayer
  */
 class LiveController(private val ctx: Context) {
     var preview by mutableStateOf<LiveChannel?>(null)
+    var lastChannel by mutableStateOf<LiveChannel?>(null)
     var focusedChannel by mutableStateOf<LiveChannel?>(null)
+    var urlMemory: (String) -> String? = { null }
+    var onUrlWorked: (String, String) -> Unit = { _, _ -> }
+    private var activeUrls: List<String> = emptyList()
     var maximized by mutableStateOf(false)
     var showOverlay by mutableStateOf(true)
     var engineName by mutableStateOf("none")
@@ -98,7 +102,14 @@ class LiveController(private val ctx: Context) {
             mp.setEventListener { event ->
                 when (event.type) {
                     MediaPlayer.Event.Playing, MediaPlayer.Event.Vout ->
-                        Log.i("SreebLive", "vlc playing ${preview?.name}")
+                        mainHandler.post {
+                            preview?.let { ch ->
+                                activeUrls.getOrNull(urlIdx)?.let { u ->
+                                    onUrlWorked(Logic.normalizeLiveName(ch.name), u)
+                                }
+                            }
+                            Log.i("SreebLive", "vlc playing ${preview?.name}")
+                        }
                     MediaPlayer.Event.EncounteredError,
                     MediaPlayer.Event.EndReached ->
                         mainHandler.post { onStreamError("vlc") }
@@ -121,6 +132,15 @@ class LiveController(private val ctx: Context) {
         }
         val p = ExoPlayer.Builder(ctx).build().apply { playWhenReady = true }
         p.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY && isPlaying) {
+                    preview?.let { ch ->
+                        activeUrls.getOrNull(urlIdx)?.let { u ->
+                            onUrlWorked(Logic.normalizeLiveName(ch.name), u)
+                        }
+                    }
+                }
+            }
             override fun onPlayerError(error: PlaybackException) {
                 onStreamError("exo")
             }
@@ -148,12 +168,23 @@ class LiveController(private val ctx: Context) {
     }
 
     fun play(ch: LiveChannel, urlIndex: Int = 0) {
-        preview = ch; urlIdx = urlIndex; isPlaying = true; paused = false
-        onPlayStart()
-        val url = ch.urls.getOrNull(urlIndex) ?: run {
-            isPlaying = false
+        val ordered = if (urlIndex == 0) {
+            Logic.orderedLiveUrls(ch.urls, urlMemory(Logic.normalizeLiveName(ch.name)))
+        } else {
+            activeUrls.ifEmpty { ch.urls }
+        }
+        activeUrls = ordered
+        val url = ordered.getOrNull(urlIndex) ?: run {
+            preview = ch; urlIdx = urlIndex; isPlaying = false; paused = false
+            onChannelFailed(ch)
             return
         }
+        val prev = preview
+        if (prev != null && Logic.normalizeLiveName(prev.name) != Logic.normalizeLiveName(ch.name)) {
+            lastChannel = prev
+        }
+        preview = ch; urlIdx = urlIndex; isPlaying = true; paused = false
+        onPlayStart()
         Log.i("SreebLive", "play ${ch.name} urlIdx=$urlIndex engine=$engineName")
         if (ensureVlc()) {
             try {
@@ -212,8 +243,9 @@ class LiveController(private val ctx: Context) {
         if (!isPlaying) return
         val ch = preview ?: return
         Log.w("SreebLive", "$engine error on ${ch.name} urlIdx=$urlIdx")
+        val urls = activeUrls.ifEmpty { ch.urls }
         when {
-            urlIdx + 1 < ch.urls.size -> {
+            urlIdx + 1 < urls.size -> {
                 onErrorMessage("Stream failed — trying alternate feed")
                 play(ch, urlIdx + 1)
             }
@@ -222,7 +254,7 @@ class LiveController(private val ctx: Context) {
                 onErrorMessage("Trying alternate player…")
                 releaseVlc()
                 val p = ensureExo()
-                val url = ch.urls.firstOrNull() ?: run {
+                val url = urls.firstOrNull() ?: run {
                     isPlaying = false
                     return
                 }
@@ -236,6 +268,17 @@ class LiveController(private val ctx: Context) {
                 onChannelFailed(ch)
             }
         }
+    }
+
+    fun toggleLast() {
+        val target = lastChannel ?: run {
+            Toast.makeText(ctx, "No previous channel yet",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        focusedChannel = target
+        showOverlay = true
+        play(target)
     }
 
     fun zap(delta: Int, list: List<LiveChannel>) {
@@ -461,6 +504,13 @@ fun LiveScreen(
 
     val liveFail = remember { Logic.FailTracker() }
     DisposableEffect(Unit) {
+        controller.urlMemory = { key -> prefs.liveUrlMemory[key] }
+        controller.onUrlWorked = { key, url ->
+            if (prefs.liveUrlMemory[key] != url) {
+                prefs.liveUrlMemory[key] = url
+                onPrefsChanged()
+            }
+        }
         controller.onErrorMessage = { msg ->
             Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
         }
@@ -668,7 +718,9 @@ fun LiveScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     color = Noir.Ivory, maxLines = 1,
                                     overflow = TextOverflow.Ellipsis)
-                                Text("● LIVE · OK again for full screen · MENU ★",
+                                Text(Logic.livePreviewHint(ch.name,
+                                    controller.focusedChannel?.name,
+                                    controller.isPlaying),
                                     color = Noir.GoldLight, fontSize = 13.sp)
                             }
                         }
@@ -748,9 +800,9 @@ fun LiveFullscreen(
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text("● LIVE  ·  CH $number" +
-                                if (controller.paused) "  ·  ❚❚ Paused" else "" +
-                                if (controller.muted) "  ·  Muted"
-                                else "  ·  Vol ${controller.volume}",
+                                (if (controller.paused) "  ·  ❚❚ Paused" else "") +
+                                (if (controller.muted) "  ·  Muted"
+                                else "  ·  Vol ${controller.volume}"),
                                 color = Noir.GoldLight, fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 2.sp)
@@ -779,6 +831,10 @@ fun LiveFullscreen(
                             focusName = "live-next",
                             modifier = pill("live-next")) {
                             controller.zap(1, channels) }
+                        FanousButton("↶ Last", compact = true,
+                            focusName = "live-last",
+                            modifier = pill("live-last")) {
+                            controller.toggleLast() }
                         FanousButton(if (isFav) "★ Favorited" else "☆ Favorite",
                             compact = true, focusName = "live-favorite",
                             modifier = pill("live-favorite")) { onToggleFavorite() }
@@ -811,15 +867,17 @@ private fun LiveRow(
     Column(
         modifier.fillMaxWidth()
             .fanousFocus(focused, Noir.ButtonRadius)
-            .clip(shape)
-            .background(when {
-                focused -> Noir.GlassHigh
-                selected -> Noir.Gold.copy(alpha = 0.20f)
-                else -> Noir.Glass
-            })
+            .frostSurface(
+                radius = Noir.ButtonRadius,
+                focused = focused,
+                baseColor = when {
+                    selected -> Noir.Gold.copy(alpha = 0.20f)
+                    else -> Noir.GlassSmoke
+                },
+            )
             .border(1.dp, when {
-                focused || selected -> Noir.Gold
-                else -> Noir.Line
+                selected -> Noir.Gold
+                else -> Color.Transparent
             }, shape)
             .onFocusChanged {
                 focused = it.isFocused
@@ -853,15 +911,17 @@ private fun LiveChannelRow(
     Row(
         modifier.fillMaxWidth()
             .fanousFocus(focused, Noir.ButtonRadius)
-            .clip(shape)
-            .background(when {
-                focused -> Noir.GlassHigh
-                playing -> Noir.Gold.copy(alpha = 0.20f)
-                else -> Noir.Glass
-            })
+            .frostSurface(
+                radius = Noir.ButtonRadius,
+                focused = focused,
+                baseColor = when {
+                    playing -> Noir.Gold.copy(alpha = 0.20f)
+                    else -> Noir.GlassSmoke
+                },
+            )
             .border(1.dp, when {
-                focused || playing -> Noir.Gold
-                else -> Noir.Line
+                playing -> Noir.Gold
+                else -> Color.Transparent
             }, shape)
             .onFocusChanged {
                 focused = it.isFocused

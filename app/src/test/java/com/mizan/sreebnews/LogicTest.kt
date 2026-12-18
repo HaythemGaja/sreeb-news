@@ -997,6 +997,8 @@ class LogicTest {
     @Test fun liveTransportGraphOrderAndClamp() {
         assertEquals("live-pause", Logic.transportNeighbor("live-prev", 1))
         assertEquals("live-next", Logic.transportNeighbor("live-pause", 1))
+        assertEquals("live-last", Logic.transportNeighbor("live-next", 1))
+        assertEquals("live-favorite", Logic.transportNeighbor("live-last", 1))
         assertEquals("live-mute", Logic.transportNeighbor("live-channels", 1))
         assertEquals("live-mute", Logic.transportNeighbor("live-mute", 1))
         assertEquals("live-prev", Logic.transportNeighbor("live-prev", -1))

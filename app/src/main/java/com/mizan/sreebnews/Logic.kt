@@ -1137,7 +1137,7 @@ object Logic {
 
     /** Live transport pill order (Fanous LiveControls). */
     val liveTransport = listOf("live-prev", "live-pause", "live-next",
-        "live-favorite", "live-channels", "live-mute")
+        "live-last", "live-favorite", "live-channels", "live-mute")
 
     fun transportNeighbor(id: String, delta: Int): String {
         val i = liveTransport.indexOf(id)

@@ -86,8 +86,9 @@ fun NewscastScreen(
     var showOverlay by remember { mutableStateOf(true) }
     var durationSec by remember { mutableDoubleStateOf(0.0) }
     var clipStartMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var activePlayMs by remember { mutableLongStateOf(0L) }
+    var activePlayMs by remember { mutableLongStateOf((startSeconds * 1000).toLong().coerceAtLeast(0L)) }
     var segmentStartMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var seekVersion by remember { mutableIntStateOf(0) }
     val webRef = remember { mutableStateOf<WebView?>(null) }
     val loadedIdRef = remember { mutableStateOf<String?>(null) }
     val clip = queue.getOrNull(index)
@@ -126,6 +127,9 @@ fun NewscastScreen(
     fun seekBy(deltaSec: Double) {
         val target = Logic.seekTarget(positionSec, durationSec, deltaSec)
         positionSec = target
+        activePlayMs = (target * 1000).toLong().coerceAtLeast(0L)
+        segmentStartMs = System.currentTimeMillis()
+        seekVersion++
         webRef.value?.evaluateJavascript(
             "if(window.player&&player.seekTo)player.seekTo($target,true);", null)
         showOverlay = true
@@ -248,7 +252,7 @@ fun NewscastScreen(
         }
     }
 
-    LaunchedEffect(index, showOverlay) {
+    LaunchedEffect(index, showOverlay, paused) {
         // v1.6: our overlay stays 8s (v1.5 test: YouTube's own chrome
         // was what he saw; ours had already auto-hidden).
         if (showOverlay && !paused) { delay(8000); showOverlay = false }
@@ -262,7 +266,7 @@ fun NewscastScreen(
     }
     // Backup ended-timer from the player's own duration (feeds carry none;
     // some TV WebViews drop the ENDED state). Tracks active (unpaused) time.
-    LaunchedEffect(index, durationSec, paused) {
+    LaunchedEffect(index, durationSec, paused, seekVersion) {
         if (durationSec > 5 && !paused) {
             val elapsed = activePlayMs + (System.currentTimeMillis() - segmentStartMs).coerceAtLeast(0L)
             val waitMs = ((durationSec + 4) * 1000).toLong() - elapsed
@@ -342,10 +346,12 @@ fun NewscastScreen(
                             fun onError(code: Int) { post { errorState(code) } }
                             @JavascriptInterface
                             fun onState(state: Int) {
-                                guard.onState(state)
                                 Log.i("SreebPlayer", "state=$state " +
                                     "variant=$variant index=$index")
-                                post { diagTick++ }
+                                post {
+                                    guard.onState(state)
+                                    diagTick++
+                                }
                             }
                             @JavascriptInterface
                             fun onDuration(d: Double) {
@@ -582,18 +588,20 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                         fun onEnded() { post { advanceState() } }
                         @JavascriptInterface
                         fun onError(code: Int) {
-                            heroFails++
-                            val stop = heroFails >= queueSize.coerceAtLeast(1)
-                            Log.w("SreebPlayer",
-                                "hero preview error code=$code " +
-                                    "variant=$variant fails=$heroFails stop=$stop")
-                            if (!stop) post { advanceState() }
+                            post {
+                                heroFails++
+                                val stop = heroFails >= queueSize.coerceAtLeast(1)
+                                Log.w("SreebPlayer",
+                                    "hero preview error code=$code " +
+                                        "variant=$variant fails=$heroFails stop=$stop")
+                                if (!stop) advanceState()
+                            }
                         }
                         @JavascriptInterface
                         fun onState(state: Int) {
-                            if (state == 1) heroFails = 0
                             Log.i("SreebPlayer",
                                 "hero state=$state variant=$variant")
+                            if (state == 1) post { heroFails = 0 }
                         }
                         @JavascriptInterface
                         fun onDuration(d: Double) { }
@@ -821,9 +829,11 @@ fun MiniPlayer(
                             fun onError(code: Int) { post { errorState(code) } }
                             @JavascriptInterface
                             fun onState(state: Int) {
-                                guard.onState(state)
-                                if (state == 1) miniPlaying = true
                                 Log.i("SreebPlayer", "mini state=$state index=$index")
+                                post {
+                                    guard.onState(state)
+                                    if (state == 1) miniPlaying = true
+                                }
                             }
                             @JavascriptInterface
                             fun onDuration(d: Double) { post { if (d > 0) durationSec = d } }
