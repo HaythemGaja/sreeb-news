@@ -1,11 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Leanback banner 320x180 -->
+<!-- Android TV Leanback banner 320x180 — Noir & Gold Sreeb News -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="320dp" android:height="180dp"
     android:viewportWidth="320" android:viewportHeight="180">
-    <path android:fillColor="#0B0E14" android:pathData="M0,0h320v180h-320z"/>
-    <path android:fillColor="#E50914" android:pathData="M0,0h320v10h-320z"/>
-    <path android:fillColor="#F5C518" android:pathData="M120,45 L215,95 L120,145 Z"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M36,150h150v9h-150z"/>
-    <path android:fillColor="#9AA7BD" android:pathData="M36,165h96v7h-96z"/>
+    <!-- Warm black background -->
+    <path android:fillColor="#0E0C0B" android:pathData="M0,0h320v180h-320z"/>
+    <!-- Subtle panel surface -->
+    <path android:fillColor="#151210" android:pathData="M14,14h292v152h-292z"/>
+    <!-- Double-frame gold border -->
+    <path android:fillColor="#00000000" android:strokeColor="#D4A64A" android:strokeWidth="2.5"
+        android:pathData="M14,14h292v152h-292z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#4A4036" android:strokeWidth="1"
+        android:pathData="M20,20h280v140h-280z"/>
+    <!-- Left framed emblem badge -->
+    <path android:fillColor="#1C1814"
+        android:pathData="M48,50h72a10,10 0 0,1 10,10v60a10,10 0 0,1 -10,10h-72a10,10 0 0,1 -10,-10v-60a10,10 0 0,1 10,-10z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#D4A64A" android:strokeWidth="2.2"
+        android:pathData="M48,50h72a10,10 0 0,1 10,10v60a10,10 0 0,1 -10,10h-72a10,10 0 0,1 -10,-10v-60a10,10 0 0,1 10,-10z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#E8C877" android:strokeWidth="1"
+        android:pathData="M50,55h68a6,6 0 0,1 6,6v58a6,6 0 0,1 -6,6h-68a6,6 0 0,1 -6,-6v-58a6,6 0 0,1 6,-6z"/>
+    <!-- Gold play triangle inside badge -->
+    <path android:fillColor="#D4A64A" android:pathData="M71,69 L105,90 L71,111 Z"/>
+    <path android:fillColor="#E8C877" android:pathData="M71,69 L105,90 L71,90 Z"/>
+    <!-- Right side gold rule + broadcast headline bars -->
+    <path android:fillColor="#D4A64A" android:pathData="M156,64h38v4h-38z"/>
+    <path android:fillColor="#E8C877"
+        android:pathData="M204,63a3,3 0 1,1 0,6a3,3 0 1,1 0,-6z"/>
+    <path android:fillColor="#F4EDE1" android:pathData="M156,82h118v11h-118z"/>
+    <path android:fillColor="#D8CDBB" android:pathData="M156,102h92v8h-92z"/>
+    <path android:fillColor="#9C9184" android:pathData="M156,118h64v6h-64z"/>
 </vector>

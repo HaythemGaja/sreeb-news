@@ -1,12 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Distinct from the Sreeb launcher's red S: gold play triangle over
-     headline bars on dark navy. -->
+<!-- Noir & Gold Sreeb News mark: Fanous-style gold double frame,
+     play emblem, and clean ivory broadcast headline bars. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#0B0E14" android:pathData="M0,0h108v108h-108z"/>
-    <path android:fillColor="#E50914" android:pathData="M22,26h64v7h-64z"/>
-    <path android:fillColor="#F5C518" android:pathData="M42,40 L74,58 L42,76 Z"/>
-    <path android:fillColor="#9AA7BD" android:pathData="M22,84h44v6h-44z"/>
-    <path android:fillColor="#9AA7BD" android:pathData="M22,94h30v6h-30z"/>
+    <!-- Frosted dark plaque inside adaptive safe zone -->
+    <path android:fillColor="#191512"
+        android:pathData="M30,22h48a8,8 0 0,1 8,8v48a8,8 0 0,1 -8,8h-48a8,8 0 0,1 -8,-8v-48a8,8 0 0,1 8,-8z"/>
+    <!-- Outer gold frame -->
+    <path android:fillColor="#00000000" android:strokeColor="#D4A64A" android:strokeWidth="2.4"
+        android:pathData="M30,22h48a8,8 0 0,1 8,8v48a8,8 0 0,1 -8,8h-48a8,8 0 0,1 -8,-8v-48a8,8 0 0,1 8,-8z"/>
+    <!-- Inner light-gold frame -->
+    <path android:fillColor="#00000000" android:strokeColor="#E8C877" android:strokeWidth="1.1"
+        android:pathData="M32,26.5h44a5.5,5.5 0 0,1 5.5,5.5v44a5.5,5.5 0 0,1 -5.5,5.5h-44a5.5,5.5 0 0,1 -5.5,-5.5v-44a5.5,5.5 0 0,1 5.5,-5.5z"/>
+    <!-- Subtle live indicator bar at top -->
+    <path android:fillColor="#D4A64A" android:pathData="M34,34h24v3h-24z"/>
+    <!-- Live pulse dot -->
+    <path android:fillColor="#E8C877"
+        android:pathData="M71,33a2.5,2.5 0 1,1 0,5a2.5,2.5 0 1,1 0,-5z"/>
+    <!-- Crisp gold play emblem -->
+    <path android:fillColor="#D4A64A" android:pathData="M43,43 L69,56 L43,69 Z"/>
+    <path android:fillColor="#E8C877" android:pathData="M43,43 L69,56 L43,56 Z"/>
+    <!-- Ivory headline bars -->
+    <path android:fillColor="#F4EDE1" android:pathData="M34,73h34v2.8h-34z"/>
+    <path android:fillColor="#9C9184" android:pathData="M34,78h22v2.4h-22z"/>
 </vector>

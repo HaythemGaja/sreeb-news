@@ -8,6 +8,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -138,6 +141,7 @@ fun SreebApp(appActive: Boolean = true) {
     // v1.7: continuous categorized newscast. Category persists;
     // hero and full-screen share queue + position.
     var category by remember { mutableStateOf(prefs.category) }
+    var liveMode by remember { mutableStateOf(false) }
     // v1.9: category counts computed on Default, never in
     // composition (v1.8 classified the 694 pool on Main).
     var counts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
@@ -469,7 +473,19 @@ fun SreebApp(appActive: Boolean = true) {
     }
 
     fun goTab(target: Screen) {
-        if (target == screen) return
+        if (target == Screen.LIVE) {
+            screen = Screen.HOME
+            liveMode = true
+            if (liveController.preview == null && live.isNotEmpty()) {
+                liveController.play(live.first())
+            }
+            return
+        }
+        if (target == screen && !liveMode) return
+        if (target == Screen.HOME) {
+            liveController.stop()
+            liveMode = false
+        }
         val t0 = System.currentTimeMillis()
         if (screen == Screen.SETTINGS) {
             save()
@@ -541,8 +557,17 @@ fun SreebApp(appActive: Boolean = true) {
                 newscastStart = 0; newscastStartSec = 0.0
                 miniActive = false; miniControls = false
                 liveController.stop()
-                screen = Screen.NEWSCAST
+                // Play inside the integrated Home player instead of opening a separate screen.
+                screen = Screen.HOME
             }
+        }
+    }
+
+    // Persist prefs (category, watched history, scores, headline positions) when leaving the app.
+    LaunchedEffect(appActive) {
+        if (!appActive) {
+            prefs.category = category
+            save()
         }
     }
 
@@ -650,22 +675,54 @@ fun SreebApp(appActive: Boolean = true) {
                         setupNav = Logic.SetupNav(1, singleStep = true)
                         screen = Screen.SETUP
                     },
+                    onClipWatched = { clip ->
+                        if (prefs.watched.add(clip.videoId)) {
+                            prefs.watchedOrder.remove(clip.videoId)
+                            prefs.watchedOrder.add(clip.videoId)
+                            save()
+                        }
+                    },
+                    liveChannels = live,
+                    liveController = liveController,
+                    liveMode = liveMode,
+                    onToggleLive = { enable ->
+                        liveMode = enable
+                        if (enable) {
+                            miniActive = false; miniControls = false
+                            liveController.urlMemory = { name -> prefs.liveUrlMemory[name] }
+                            liveController.onUrlWorked = { name, url ->
+                                prefs.liveUrlMemory[name] = url
+                                save()
+                            }
+                            liveController.onChannelFailed = { failed ->
+                                val idx = live.indexOfFirst { it.name == failed.name }
+                                if (live.size > 1 && idx >= 0) {
+                                    liveController.play(live[(idx + 1) % live.size])
+                                }
+                            }
+                            val startCh = liveController.preview ?: live.firstOrNull()
+                            if (startCh != null) liveController.play(startCh)
+                        } else {
+                            liveController.maximized = false
+                            liveController.stop()
+                        }
+                    },
+                    onSavePrefs = { save() },
                 )
-                Screen.LIVE -> LiveScreen(
-                    channels = live, prefs = prefs, loading = loading,
-                    controller = liveController,
-                    onPrefsChanged = { save() },
-                    weather = weather, onTab = { goTab(it) },
-                    onBackHome = { screen = Screen.HOME },
-                )
+                Screen.LIVE -> {
+                    LaunchedEffect(Unit) {
+                        liveMode = true
+                        screen = Screen.HOME
+                    }
+                }
                 Screen.NEWSCAST -> NewscastScreen(
                     queue = queue, prefs = prefs, note = queueNote,
                     startIndex = newscastStart, category = category,
                     appActive = appActive, startSeconds = newscastStartSec,
                     onExit = { idx, posSec ->
-                        // Back shrinks to mini player, keeps playing.
+                        // Return straight to the single integrated Home player (no floating mini player).
                         heroIdx = idx; miniStartSec = posSec
-                        miniActive = true; miniControls = false
+                        miniActive = false; miniControls = false
                         restoreHeadlineFocus = playingHeadlineKey.isNotBlank()
                         save(); screen = Screen.HOME
                         Log.i("SreebPlayer", "shrink to mini index=$idx pos=$posSec")
@@ -709,49 +766,6 @@ fun SreebApp(appActive: Boolean = true) {
                     },
                     onSave = { save() },
                 )
-            }
-            // v1.11 mini player overlay: survives Home/Live/Settings
-            // browsing; MENU toggles its control focus.
-            if (Logic.playerOwner(screen, miniActive) ==
-                Logic.PlayerOwner.MINI && queue.isNotEmpty()) {
-                DisposableEffect(Unit) {
-                    KeyBus.miniControlsOff = { miniControls = false }
-                    onDispose { KeyBus.miniControlsOff = null }
-                }
-                DisposableEffect(miniControls) {
-                    if (!miniControls) {
-                        KeyBus.miniToggle = { miniControls = true }
-                        onDispose { KeyBus.miniToggle = null }
-                    } else onDispose { }
-                }
-                Box(Modifier.fillMaxSize().padding(18.dp),
-                    contentAlignment = Alignment.BottomEnd) {
-                    MiniPlayer(
-                        queue = queue, index = heroIdx, prefs = prefs,
-                        category = category, appActive = appActive,
-                        startSeconds = miniStartSec,
-                        controlsActive = miniControls,
-                        onIndexChange = { heroIdx = it },
-                        onExpand = { idx, posSec ->
-                            newscastStart = idx; newscastStartSec = posSec
-                            miniActive = false; miniControls = false
-                            liveController.stop()
-                            screen = Screen.NEWSCAST
-                        },
-                        onClose = {
-                            miniActive = false; miniControls = false; save()
-                        },
-                        onWatched = { clip, secs, finished ->
-                            prefs.watched.add(clip.videoId)
-                            prefs.watchedOrder.remove(clip.videoId)
-                            prefs.watchedOrder.add(clip.videoId)
-                            prefs.scores[clip.sourceId] = Logic.updateScore(
-                                prefs.scores[clip.sourceId] ?: 0.0, secs, finished)
-                            save()
-                        },
-                        onNeedMore = { refillQueue() },
-                    )
-                }
             }
         }
     }
@@ -879,6 +893,12 @@ fun HomeScreen(
     onHeadline: (Headline) -> Unit, onHeadlineInfo: (Headline) -> Unit,
     onRefresh: () -> Unit, onFinishSetup: () -> Unit,
     onConfirmPlace: () -> Unit,
+    onClipWatched: (Clip) -> Unit = {},
+    liveChannels: List<LiveChannel> = emptyList(),
+    liveController: LiveController? = null,
+    liveMode: Boolean = false,
+    onToggleLive: (Boolean) -> Unit = {},
+    onSavePrefs: () -> Unit = {},
 ) {
     var clockStr by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
@@ -889,20 +909,29 @@ fun HomeScreen(
         }
     }
     var focusedHeadline by remember { mutableStateOf<Headline?>(null) }
+    var playbackSpeed by remember { mutableFloatStateOf(1f) }
+    val speedOptions = remember { listOf(1f, 1.25f, 1.5f, 2f, 0.75f) }
+    fun speedLabel(s: Float): String = when (s) {
+        1f -> "1×"
+        1.25f -> "1.25×"
+        1.5f -> "1.5×"
+        2f -> "2×"
+        else -> "0.75×"
+    }
     val playFocus = remember { FocusRequester() }
     val nextFocus = remember { FocusRequester() }
-    val miniFocus = remember { FocusRequester() }
     val refreshFocus = remember { FocusRequester() }
     val extraFocus = remember { FocusRequester() }
     val liveNavFocus = remember { FocusRequester() }
     val settingsNavFocus = remember { FocusRequester() }
     val nowPlayingFocus = remember { FocusRequester() }
+    val stageFocus = remember { FocusRequester() }
+    val speedFocus = remember { FocusRequester() }
 
     var lastHeroFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var currentFocus by remember { mutableStateOf("") }
     fun heroReq(id: String): FocusRequester = when (id) {
         "home-next" -> nextFocus
-        "home-mini" -> miniFocus
         "home-refresh" -> refreshFocus
         "home-extra" -> extraFocus
         else -> playFocus
@@ -913,6 +942,10 @@ fun HomeScreen(
             when {
                 code == KeyEvent.KEYCODE_INFO && focusedHeadline != null -> {
                     onHeadlineInfo(focusedHeadline!!); true
+                }
+                code == KeyEvent.KEYCODE_BACK && liveMode && liveController?.maximized == true -> {
+                    liveController.maximized = false
+                    true
                 }
                 code == KeyEvent.KEYCODE_BACK &&
                     Logic.backConsumed(Screen.HOME, currentFocusState, false) -> {
@@ -934,7 +967,7 @@ fun HomeScreen(
     var lastFocusedHead by remember { mutableIntStateOf(0) }
 
     val visibleCats = Logic.categories.filter { (id, _) ->
-        id == "all" || (counts[id] ?: 0) > 0 || id == category
+        id == "all" || id == "recent" || (counts[id] ?: 0) > 0 || id == category
     }
     val visibleHeadlines = headlines.take(30)
     val headlineListState = rememberLazyListState()
@@ -1063,8 +1096,8 @@ fun HomeScreen(
                         val count = counts[id] ?: 0
                         FanousButton(
                             "$activePrefix$displayLabel" + if (count > 0) "  $count" else "",
-                            primary = (id == category),
-                            selected = (id == category),
+                            primary = (!liveMode && id == category),
+                            selected = (!liveMode && id == category),
                             compact = true,
                             focusName = "category-$id",
                             modifier = Modifier.fillMaxWidth()
@@ -1080,7 +1113,10 @@ fun HomeScreen(
                                     right = lastHeroFocus ?: playFocus
                                     if (catIdx == visibleCats.lastIndex) down = liveNavFocus
                                 },
-                        ) { onCategory(id) }
+                        ) {
+                            if (liveMode) onToggleLive(false)
+                            onCategory(id)
+                        }
                     }
                 }
 
@@ -1088,7 +1124,10 @@ fun HomeScreen(
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Noir.Line))
                 Spacer(Modifier.height(8.dp))
                 FanousButton(
-                    "• Live TV",
+                    (if (liveMode) "▸ " else "• ") + "Live TV" +
+                        if (liveChannels.isNotEmpty()) "  ${liveChannels.size}" else "",
+                    primary = liveMode,
+                    selected = liveMode,
                     compact = true,
                     focusName = "tab-live",
                     modifier = Modifier.fillMaxWidth()
@@ -1098,7 +1137,7 @@ fun HomeScreen(
                             right = lastHeroFocus ?: playFocus
                             down = settingsNavFocus
                         },
-                ) { onTab(Screen.LIVE) }
+                ) { onToggleLive(true) }
                 Spacer(Modifier.height(4.dp))
                 FanousButton(
                     "⚙ Settings",
@@ -1128,8 +1167,60 @@ fun HomeScreen(
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(bottom = 4.dp))
 
-                // Top horizontal card strip: NOW PLAYING + upcoming headlines
-                LazyRow(
+                // Top horizontal strip: live TV channels in Live mode, or NOW PLAYING + headlines in news feed.
+                if (liveMode) {
+                    LazyRow(
+                        Modifier.fillMaxWidth().height(92.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        itemsIndexed(liveChannels, key = { i, ch -> "${ch.name}_$i" }) { chIdx, ch ->
+                            val isActiveCh = liveController?.preview?.name == ch.name
+                            val isFav = Logic.normalizeLiveName(ch.name) in prefs.favLive
+                            ArtCard(
+                                Modifier.width(210.dp).fillMaxHeight()
+                                    .border(
+                                        if (isActiveCh) 2.dp else 0.dp,
+                                        if (isActiveCh) Noir.Gold else Color.Transparent,
+                                        RoundedCornerShape(Noir.CardRadius),
+                                    )
+                                    .focusProperties {
+                                        down = stageFocus
+                                        if (chIdx == 0) left = resolveCatFocus()
+                                    },
+                                onClick = { liveController?.play(ch) },
+                                focusName = "live-ch-$chIdx",
+                            ) {
+                                Box(Modifier.fillMaxSize().background(Noir.Panel)) {
+                                    ChannelLogo(
+                                        ch.name, ch.logo,
+                                        Modifier.align(Alignment.CenterEnd)
+                                            .padding(end = 10.dp, bottom = 14.dp)
+                                            .size(44.dp),
+                                        initialSize = 18.sp,
+                                    )
+                                    BottomScrim()
+                                    Column(
+                                        Modifier.align(Alignment.BottomStart)
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            (if (isActiveCh) "● LIVE  ·  " else "CH ${chIdx + 1}  ·  ") +
+                                                (if (isFav) "★ " else "") + ch.country.uppercase(),
+                                            color = if (isActiveCh) Noir.GoldLight else Noir.Muted,
+                                            fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                        )
+                                        Text(
+                                            ch.name, color = Noir.Ivory, fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else LazyRow(
                     Modifier.fillMaxWidth().height(92.dp),
                     state = headlineListState,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1145,7 +1236,7 @@ fun HomeScreen(
                                         down = lastHeroFocus ?: playFocus
                                         right = if (visibleHeadlines.isNotEmpty())
                                             resolveHeadFocus()
-                                            else nowPlayingFocus
+                                            else if (queue.isNotEmpty()) nowPlayingFocus else playFocus
                                     },
                                 onClick = { onPlayNewscast(safeIdx) },
                                 focusName = "home-now-playing",
@@ -1157,6 +1248,17 @@ fun HomeScreen(
                                     NetImage(hero.thumb, Modifier.fillMaxSize())
                                 else InitialArt(hero.sourceName, Modifier.fillMaxSize())
                                 Box(Modifier.fillMaxSize().background(Color(0x660E0C0B)))
+                                if (hero.videoId in prefs.watched) {
+                                    Text(
+                                        "✓ WATCHED",
+                                        color = Noir.GoldLight, fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
+                                        modifier = Modifier.align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .background(Color(0xCC0E0C0B), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                                 Column(
                                     Modifier.align(Alignment.BottomStart)
                                         .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1253,26 +1355,68 @@ fun HomeScreen(
 
                 Spacer(Modifier.height(10.dp))
 
-                // Main single video stage (occupies bulk of right pane)
+                // Main single video stage: auto-plays; clicking opens full-screen; failures move to next.
+                var stageFocused by remember { mutableStateOf(false) }
                 Box(
                     Modifier.weight(1f).fillMaxWidth()
+                        .focusRequester(stageFocus)
+                        .fanousFocus(stageFocused, Noir.CardRadius)
                         .clip(RoundedCornerShape(Noir.CardRadius))
-                        .border(1.5.dp, Noir.Gold.copy(alpha = 0.72f),
+                        .border(1.5.dp, if (stageFocused) Noir.GoldLight else Noir.Gold.copy(alpha = 0.72f),
                             RoundedCornerShape(Noir.CardRadius))
-                        .background(Noir.Panel),
+                        .background(Noir.Panel)
+                        .onFocusChanged {
+                            stageFocused = it.isFocused
+                            if (it.isFocused) currentFocus = "home-stage"
+                        }
+                        .focusable()
+                        .focusProperties {
+                            up = resolveHeadFocus()
+                            down = playFocus
+                            left = resolveCatFocus()
+                            right = stageFocus
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            if (liveMode) {
+                                if (liveController?.preview != null) liveController.maximized = true
+                            } else if (hero != null) onPlayNewscast(safeIdx)
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (!miniActive) {
-                        if (hero != null)
-                            HeroPreview(hero, prefs, Modifier.fillMaxSize(),
-                                appActive = appActive, queueSize = queue.size) {
-                                heroAdvance()
-                            }
-                        else InitialArt("Sreeb", Modifier.fillMaxSize())
-                    } else {
+                    if (liveMode && liveController != null) {
+                        if (liveController.preview != null) LiveSurface(liveController)
+                        else InitialArt("Live TV", Modifier.fillMaxSize())
+                    } else if (hero != null)
+                        HeroPreview(hero, prefs, Modifier.fillMaxSize(),
+                            appActive = appActive, queueSize = queue.size,
+                            muted = false, playbackRate = playbackSpeed,
+                            onWatched = onClipWatched) {
+                            heroAdvance()
+                        }
+                    else InitialArt("Sreeb", Modifier.fillMaxSize())
+                    if (!liveMode && hero != null && hero.videoId in prefs.watched) {
                         Text(
-                            "Playing in Mini Player — press OK to expand",
-                            color = Noir.Muted, fontSize = 14.sp,
+                            "✓ WATCHED",
+                            color = Noir.GoldLight, fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp,
+                            modifier = Modifier.align(Alignment.TopStart)
+                                .padding(10.dp)
+                                .background(Color(0xCC0E0C0B), RoundedCornerShape(Noir.ButtonRadius))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                    if (stageFocused && !liveMode && hero != null) {
+                        Text(
+                            "Press OK for full screen",
+                            color = Noir.GoldLight, fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .background(Color(0xCC0E0C0B), RoundedCornerShape(Noir.ButtonRadius))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -1288,17 +1432,24 @@ fun HomeScreen(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            hero?.title ?: if (loading) "Fetching your clips…"
+                            if (liveMode) liveController?.preview?.name ?: "Select a live channel above"
+                            else hero?.title ?: if (loading) "Fetching your clips…"
                                 else "No clips yet — press Refresh",
                             fontFamily = Noir.Serif, fontSize = 17.sp, lineHeight = 20.sp,
                             fontWeight = FontWeight.SemiBold, color = Noir.Ivory,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            if (hero != null) {
+                            if (liveMode) {
+                                val ch = liveController?.preview
+                                if (ch != null) "● LIVE  ·  ${ch.country.uppercase()}" +
+                                    (if (liveController.muted) "  ·  Muted" else "")
+                                else "${liveChannels.size} channels available"
+                            } else if (hero != null) {
                                 val age = Logic.relativeAge(hero.publishedMs, System.currentTimeMillis())
                                 hero.sourceName +
                                     (if (age.isNotEmpty()) "  ·  $age" else "") +
+                                    (if (hero.videoId in prefs.watched) "  ·  ✓ Watched" else "") +
                                     "  ·  clip ${safeIdx + 1} of ${queue.size} ∞" +
                                     "  ·  ${Logic.categoryLabel(category)}"
                             } else diag,
@@ -1324,12 +1475,14 @@ fun HomeScreen(
                                     }
                                 }
                                 .focusProperties {
-                                    up = resolveHeadFocus()
+                                    up = stageFocus
                                     down = playFocus
                                     left = resolveCatFocus()
                                     right = heroReq(Logic.homeButtonNeighbor("home-play", 1, hasExtra))
                                 }) {
-                            onPlayNewscast(safeIdx)
+                            if (liveMode && liveController?.preview != null)
+                                liveController.maximized = true
+                            else onPlayNewscast(safeIdx)
                         }
                         FanousButton("Next", compact = true, focusName = "home-next",
                             modifier = Modifier
@@ -1341,26 +1494,42 @@ fun HomeScreen(
                                     }
                                 }
                                 .focusProperties {
-                                    up = resolveHeadFocus()
+                                    up = stageFocus
                                     down = nextFocus
                                     left = heroReq(Logic.homeButtonNeighbor("home-next", -1, hasExtra))
-                                    right = heroReq(Logic.homeButtonNeighbor("home-next", 1, hasExtra))
-                                }) { heroAdvance() }
-                        FanousButton("▣ Mini", compact = true, focusName = "home-mini",
-                            modifier = Modifier
-                                .focusRequester(miniFocus)
-                                .onFocusChanged {
-                                    if (it.isFocused) {
-                                        lastHeroFocus = miniFocus
-                                        currentFocus = "home-mini"
+                                    right = if (!liveMode) speedFocus
+                                        else heroReq(Logic.homeButtonNeighbor("home-next", 1, hasExtra))
+                                }) {
+                            if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
+                                val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
+                                val nextIdx = (curIdx + 1).mod(liveChannels.size)
+                                liveController.play(liveChannels[nextIdx])
+                            } else heroAdvance()
+                        }
+                        if (!liveMode) {
+                            FanousButton(
+                                speedLabel(playbackSpeed),
+                                compact = true,
+                                focusName = "home-speed",
+                                modifier = Modifier
+                                    .focusRequester(speedFocus)
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            lastHeroFocus = speedFocus
+                                            currentFocus = "home-speed"
+                                        }
                                     }
-                                }
-                                .focusProperties {
-                                    up = resolveHeadFocus()
-                                    down = miniFocus
-                                    left = heroReq(Logic.homeButtonNeighbor("home-mini", -1, hasExtra))
-                                    right = heroReq(Logic.homeButtonNeighbor("home-mini", 1, hasExtra))
-                                }) { onMiniPlayer(safeIdx) }
+                                    .focusProperties {
+                                        up = stageFocus
+                                        down = speedFocus
+                                        left = nextFocus
+                                        right = refreshFocus
+                                    },
+                            ) {
+                                val nextIdx = (speedOptions.indexOf(playbackSpeed) + 1) % speedOptions.size
+                                playbackSpeed = speedOptions[nextIdx]
+                            }
+                        }
                         FanousButton("⟳", compact = true, focusName = "home-refresh",
                             modifier = Modifier
                                 .focusRequester(refreshFocus)
@@ -1371,9 +1540,10 @@ fun HomeScreen(
                                     }
                                 }
                                 .focusProperties {
-                                    up = resolveHeadFocus()
+                                    up = stageFocus
                                     down = refreshFocus
-                                    left = heroReq(Logic.homeButtonNeighbor("home-refresh", -1, hasExtra))
+                                    left = if (!liveMode) speedFocus
+                                        else heroReq(Logic.homeButtonNeighbor("home-refresh", -1, hasExtra))
                                     right = if (hasExtra && extraAttached)
                                         heroReq(Logic.homeButtonNeighbor("home-refresh", 1, hasExtra))
                                         else refreshFocus
@@ -1422,6 +1592,21 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+        if (liveMode && liveController != null && liveController.maximized) {
+            LiveFullscreen(
+                channels = liveChannels,
+                prefs = prefs,
+                controller = liveController,
+                onChannels = { liveController.maximized = false },
+                onToggleFavorite = {
+                    val ch = liveController.preview ?: return@LiveFullscreen
+                    val favKey = Logic.normalizeLiveName(ch.name)
+                    if (favKey in prefs.favLive) prefs.favLive.remove(favKey)
+                    else prefs.favLive.add(favKey)
+                    onSavePrefs()
+                },
+            )
         }
     }
 }
@@ -1945,7 +2130,7 @@ fun SettingsScreen(
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.15 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.16 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. No account, nothing leaves this TV.",

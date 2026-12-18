@@ -971,13 +971,10 @@ class LogicTest {
         assertEquals("k\t2", snap.headlinePos["weather"])
     }
 
-    @Test fun homeButtonGraphIncludesMiniInOrder() {
-        // v1.11 regression: Next.right skipped Mini to Refresh.
+    @Test fun homeButtonGraphMatchesSinglePlayerOrder() {
         assertEquals("home-next", Logic.homeButtonNeighbor("home-play", 1, false))
-        assertEquals("home-mini", Logic.homeButtonNeighbor("home-next", 1, false))
-        assertEquals("home-refresh", Logic.homeButtonNeighbor("home-mini", 1, false))
-        assertEquals("home-mini", Logic.homeButtonNeighbor("home-refresh", -1, false))
-        assertEquals("home-next", Logic.homeButtonNeighbor("home-mini", -1, false))
+        assertEquals("home-refresh", Logic.homeButtonNeighbor("home-next", 1, false))
+        assertEquals("home-next", Logic.homeButtonNeighbor("home-refresh", -1, false))
         // Ends clamp, never wrap or fall off the row.
         assertEquals("home-play", Logic.homeButtonNeighbor("home-play", -1, false))
         assertEquals("home-refresh", Logic.homeButtonNeighbor("home-refresh", 1, false))
@@ -1024,7 +1021,6 @@ class LogicTest {
     @Test fun backLadderNeverExitsUnexpectedly() {
         // Home exits only at root focus with no mini controls.
         assertEquals(false, Logic.backConsumed(Screen.HOME, "home-play", false))
-        assertEquals(true, Logic.backConsumed(Screen.HOME, "home-mini", false))
         assertEquals(true, Logic.backConsumed(Screen.HOME, "headline-3", false))
         assertEquals(true, Logic.backConsumed(Screen.HOME, "tab-live", false))
         assertEquals(true, Logic.backConsumed(Screen.HOME, "home-play", true))

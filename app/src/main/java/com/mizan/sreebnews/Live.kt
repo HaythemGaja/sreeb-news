@@ -328,7 +328,7 @@ class LiveController(private val ctx: Context) {
 }
 
 @Composable
-private fun LiveSurface(controller: LiveController) {
+fun LiveSurface(controller: LiveController) {
     if (controller.usingVlc || controller.exoPlayer == null) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),

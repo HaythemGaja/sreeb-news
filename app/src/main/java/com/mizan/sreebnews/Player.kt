@@ -524,9 +524,9 @@ function onYouTubeIframeAPIReady(){
     playerVars:{autoplay:1,mute:${if (muted) 1 else 0},controls:0,rel:0,playsinline:1,fs:1,start:${startSeconds.toInt()},
       modestbranding:1,iv_load_policy:3},
     events:{
-      onReady:function(e){ e.target.mute(); var cur=e.target.getVideoData?e.target.getVideoData().video_id:''; if(window.pendingId && window.pendingId!==cur){ e.target.loadVideoById(window.pendingId); } else { e.target.playVideo(); }
+      onReady:function(e){ ${if (muted) "e.target.mute();" else "e.target.unMute();e.target.setVolume(100);"} var cur=e.target.getVideoData?e.target.getVideoData().video_id:''; if(window.pendingId && window.pendingId!==cur){ e.target.loadVideoById(window.pendingId); } else { e.target.playVideo(); }
         setInterval(function(){ try{ Android.onDuration(player.getDuration()||0); if(Android.onPosition)Android.onPosition(player.getCurrentTime()||0,player.getDuration()||0); }catch(x){} },1000); },
-      onStateChange:function(e){ Android.onState(e.data); if(e.data===1 && window.wantSound){ try{player.unMute();player.setVolume(100);}catch(x){} } if(e.data===0){ Android.onEnded(); } },
+      onStateChange:function(e){ Android.onState(e.data); if(e.data===1){ if(window.wantSound){ try{player.unMute();player.setVolume(100);}catch(x){} } if(window.desiredRate){ try{player.setPlaybackRate(window.desiredRate);}catch(x){} } } if(e.data===0){ Android.onEnded(); } },
       onError:function(e){ Android.onError(e.data); }
     }});
 }
@@ -546,14 +546,20 @@ function onYouTubeIframeAPIReady(){
 @Composable
 fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                 appActive: Boolean = true, queueSize: Int = 1,
+                muted: Boolean = false,
+                playbackRate: Float = 1f,
+                onWatched: (Clip) -> Unit = {},
                 onAdvance: () -> Unit) {
     val webRef = remember { mutableStateOf<WebView?>(null) }
     val loadedIdRef = remember { mutableStateOf<String?>(null) }
     val advanceState by rememberUpdatedState(onAdvance)
+    val watchedState by rememberUpdatedState(onWatched)
+    val currentClip by rememberUpdatedState(clip)
     val variant = prefs.playerVariant
     // v1.11 fail -> next: advance on every preview error, bounded by
     // queue size consecutive failures (whole queue failed = stop).
     var heroFails by remember { mutableIntStateOf(0) }
+    var hasStarted by remember(clip.videoId) { mutableStateOf(false) }
     LaunchedEffect(appActive) {
         val w = webRef.value ?: return@LaunchedEffect
         if (!appActive) w.onPause() else w.onResume()
@@ -585,7 +591,12 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                     webChromeClient = FullscreenChromeClient(this)
                     addJavascriptInterface(object {
                         @JavascriptInterface
-                        fun onEnded() { post { advanceState() } }
+                        fun onEnded() {
+                            post {
+                                watchedState(currentClip)
+                                advanceState()
+                            }
+                        }
                         @JavascriptInterface
                         fun onError(code: Int) {
                             post {
@@ -601,7 +612,12 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                         fun onState(state: Int) {
                             Log.i("SreebPlayer",
                                 "hero state=$state variant=$variant")
-                            if (state == 1) post { heroFails = 0 }
+                            if (state == 1 || state == 3) {
+                                post {
+                                    hasStarted = true
+                                    if (state == 1) heroFails = 0
+                                }
+                            }
                         }
                         @JavascriptInterface
                         fun onDuration(d: Double) { }
@@ -613,7 +629,7 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                     else "https://www.youtube-nocookie.com"
                     loadedIdRef.value = safeYtId(clip.videoId)
                     loadDataWithBaseURL(host,
-                        embedHtml(clip.videoId, host, muted = true),
+                        embedHtml(clip.videoId, host, muted = muted, unmuteOnPlay = !muted),
                         "text/html", "utf-8", null)
                     onResume()
                 }
@@ -640,10 +656,30 @@ fun HeroPreview(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
         val id = safeYtId(clip.videoId)
         if (id == loadedIdRef.value) return@LaunchedEffect
         loadedIdRef.value = id
+        val muteCmd = if (muted) "player.mute();" else "player.unMute();player.setVolume(100);"
         w.evaluateJavascript(
             "if(window.player&&player.loadVideoById){" +
-                "player.mute();player.loadVideoById('$id');}" +
+                muteCmd + "player.loadVideoById('$id');}" +
                 "else{window.pendingId='$id';}", null)
+    }
+    // Sync playback speed into the YouTube iframe player.
+    LaunchedEffect(playbackRate, clip.videoId) {
+        val w = webRef.value ?: return@LaunchedEffect
+        w.evaluateJavascript(
+            "window.desiredRate=$playbackRate;if(window.player&&player.setPlaybackRate){try{player.setPlaybackRate($playbackRate);}catch(x){}}",
+            null,
+        )
+    }
+    // If a clip fails to start playing/buffering within 12s, move to the next clip.
+    LaunchedEffect(clip.videoId) {
+        delay(12_000)
+        if (!hasStarted && appActive) {
+            heroFails++
+            val stop = heroFails >= queueSize.coerceAtLeast(1)
+            Log.w("SreebPlayer",
+                "hero stall timeout videoId=${clip.videoId} fails=$heroFails stop=$stop")
+            if (!stop) advanceState()
+        }
     }
     // Continuous hero: advance on ENDED (bridge) — but a very long
     // clip must not pin the highlight forever; cap preview at 240s.

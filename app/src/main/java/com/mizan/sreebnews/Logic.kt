@@ -893,7 +893,7 @@ object Logic {
      *  keyword classification (EN+AR). A clip is in All plus every
      *  category it matches; unclassified clips are in All only. */
     val categories = listOf(
-        "all" to "All", "local" to "Local", "national" to "National",
+        "all" to "All", "recent" to "Recently Added", "local" to "Local", "national" to "National",
         "world" to "World", "politics" to "Politics",
         "science" to "Science", "tech" to "Tech",
         "weather" to "Weather", "business" to "Business",
@@ -1035,6 +1035,7 @@ object Logic {
             for (cat in classify(clip, prefs))
                 counts[cat] = (counts[cat] ?: 0) + 1
         }
+        counts["recent"] = counts["all"] ?: 0
         return counts
     }
 
@@ -1047,6 +1048,12 @@ object Logic {
         nowMs: Long, limit: Int = 120,
         excludeIds: Set<String> = emptySet(),
     ): List<Clip> {
+        if (category == "recent") {
+            return pool.distinctBy { it.videoId }
+                .filter { it.videoId !in excludeIds && isEligibleSource(it.sourceId, prefs) }
+                .sortedByDescending { it.publishedMs }
+                .take(limit)
+        }
         val eligible = pool.distinctBy { it.videoId }.filter { clip ->
             clip.videoId !in excludeIds &&
                 isEligibleSource(clip.sourceId, prefs) &&
@@ -1125,7 +1132,7 @@ object Logic {
     /** Home hero button order. v1.11 inserted Mini in the row but
      *  left Next.right=Refresh / Refresh.left=Next, so D-pad
      *  skipped Mini entirely. This is the single source of truth. */
-    val homeButtons = listOf("home-play", "home-next", "home-mini",
+    val homeButtons = listOf("home-play", "home-next",
         "home-refresh", "home-extra")
 
     fun homeButtonNeighbor(id: String, delta: Int, hasExtra: Boolean): String {
