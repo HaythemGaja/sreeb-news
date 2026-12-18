@@ -1047,7 +1047,7 @@ object Logic {
      *  first instead of the newscast stopping. */
     fun categoryQueue(
         pool: List<Clip>, prefs: UserPrefs, category: String,
-        nowMs: Long, limit: Int = 120,
+        nowMs: Long, limit: Int = Int.MAX_VALUE,
         excludeIds: Set<String> = emptySet(),
     ): List<Clip> {
         if (category == "recent") {

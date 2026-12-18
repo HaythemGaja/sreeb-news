@@ -223,6 +223,9 @@ data class UserPrefs(
     // v1.11: last played/focused headline per category filter:
     // category -> "headlineKey\tindex".
     var headlinePos: MutableMap<String, String> = mutableMapOf(),
+    // Concept 01: persisted playback speed and closed captions preference.
+    var playbackSpeed: Float = 1f,
+    var ccEnabled: Boolean = false,
 ) {
     /** Deep copy mutable collections on Main before background IO save. */
     fun snapshot(): UserPrefs = copy(

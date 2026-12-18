@@ -162,17 +162,19 @@ class LiveController(private val ctx: Context) {
     }
 
     fun attachSurface(view: SurfaceView) {
-        if (surface === view) {
-            updateSurfaceSize(view.width, view.height)
-            return
-        }
+        if (!view.holder.surface.isValid) return
+        if (surface === view) return
         try { vlcPlayer?.vlcVout?.detachViews() } catch (_: Throwable) { }
         surface = view
         try {
-            vlcPlayer?.let {
-                it.vlcVout.setVideoView(view)
-                it.vlcVout.attachViews()
-                updateSurfaceSize(view.width, view.height)
+            vlcPlayer?.let { mp ->
+                mp.vlcVout.setVideoView(view)
+                mp.vlcVout.attachViews()
+                if (view.width > 0 && view.height > 0) {
+                    mp.vlcVout.setWindowSize(view.width, view.height)
+                    mp.aspectRatio = null
+                    mp.scale = 0f
+                }
             }
         } catch (_: Throwable) { }
     }
@@ -371,12 +373,16 @@ fun LiveSurface(controller: LiveController) {
                         ) {
                             controller.updateSurfaceSize(width, height)
                         }
-                        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) { }
+                        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                            controller.detachSurface()
+                        }
                     })
-                    controller.attachSurface(this)
+                    if (holder.surface.isValid) controller.attachSurface(this)
                 }
             },
-            update = { controller.attachSurface(it) },
+            update = { view ->
+                if (view.holder.surface.isValid) controller.attachSurface(view)
+            },
             onRelease = { controller.detachSurface() },
         )
     } else {

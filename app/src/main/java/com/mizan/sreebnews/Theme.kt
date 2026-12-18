@@ -55,24 +55,25 @@ import java.net.URL
  * (Fanous Fraunces; system serif here), spaced-capitals labels (Outfit).
  */
 object Noir {
-    val Ink = Color(0xFF0E0C0B)
-    val Panel = Color(0xFF151210)
-    val Ivory = Color(0xFFF4EDE1)
-    val IvorySoft = Color(0xFFD8CDBB)
-    val Muted = Color(0xFF9C9184)
-    val Caption = Color(0xFF8C7A5C)
-    val Line = Color(0xFF3A322C)
-    val LineLight = Color(0xFF4A4036)
+    // Concept 01: Cinematic Immersive (Dark Slate Mode) with subtle gold active accents
+    val Ink = Color(0xFF0D1117)
+    val Panel = Color(0xFF161B22)
+    val Ivory = Color(0xFFF0F3F6)
+    val IvorySoft = Color(0xFFC9D1D9)
+    val Muted = Color(0xFF8B949E)
+    val Caption = Color(0xFF6E7681)
+    val Line = Color(0xFF2B323C)
+    val LineLight = Color(0xFF3C4552)
     val Gold = Color(0xFFD4A64A)
     val GoldLight = Color(0xFFE8C877)
-    val DarkOnGold = Color(0xFF14100C)
-    val Glass = Color.White.copy(alpha = 0.08f)
-    val GlassHigh = Color.White.copy(alpha = 0.14f)
-    val GlassEdge = Color.White.copy(alpha = 0.32f)
-    val GlassSmoke = Color(0xB40E0E10)
-    val GlassSheen = Color(0x47FFFFFF)
-    val Hairline = Color(0x2EFFFFFF)
-    val Smoke = Color(0xFF0B0B0D).copy(alpha = 0.55f)
+    val DarkOnGold = Color(0xFF0D1117)
+    val Glass = Color(0xFF1C222B).copy(alpha = 0.78f)
+    val GlassHigh = Color(0xFF293240).copy(alpha = 0.92f)
+    val GlassEdge = Color.White.copy(alpha = 0.22f)
+    val GlassSmoke = Color(0xCC141921)
+    val GlassSheen = Color(0x38FFFFFF)
+    val Hairline = Color(0x26FFFFFF)
+    val Smoke = Color(0xCC0D1117)
     val CardRadius = 14.dp
     val PanelRadius = 15.dp
     val ButtonRadius = 4.dp
@@ -137,42 +138,13 @@ fun Modifier.frostSurface(
     baseColor: Color = Noir.GlassSmoke,
 ): Modifier {
     val shape = RoundedCornerShape(radius)
+    val tint = if (focused) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.04f)
+    val edge = if (focused) Color.White.copy(alpha = 0.55f) else Noir.Hairline
     return this
         .clip(shape)
         .background(baseColor)
-        .drawWithContent {
-            val r = radius.toPx()
-            val topAlpha = if (focused) 0.18f else 0.08f
-            val botAlpha = if (focused) 0.06f else 0.02f
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    listOf(
-                        Color.White.copy(alpha = topAlpha),
-                        Color.White.copy(alpha = botAlpha),
-                    )
-                ),
-                cornerRadius = CornerRadius(r, r),
-            )
-            drawContent()
-            // Top-edge glass specular highlight (Frost.topEdge)
-            val edgeAlpha = if (focused) 0.90f else 0.30f
-            val fadeEnd = maxOf(r, 2.dp.toPx())
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = edgeAlpha), Color.Transparent),
-                    startY = 0f,
-                    endY = fadeEnd,
-                ),
-                style = Stroke(width = maxOf(1f, 1.dp.toPx())),
-                cornerRadius = CornerRadius(r, r),
-            )
-            // Hairline border (GlassKit neonGlass)
-            drawRoundRect(
-                color = if (focused) Color.White.copy(alpha = 0.60f) else Noir.Hairline,
-                style = Stroke(width = maxOf(1f, (if (focused) 1.5f else 1f).dp.toPx())),
-                cornerRadius = CornerRadius(r, r),
-            )
-        }
+        .background(tint)
+        .border(if (focused) 1.5.dp else 1.dp, edge, shape)
 }
 
 /** Focus treatment: Fanous gold double frame + Frost top sheen + 1.04x grow, zero layout shift. */

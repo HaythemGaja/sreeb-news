@@ -549,12 +549,15 @@ fun HomePlayer(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                 muted: Boolean = false,
                 playbackRate: Float = 1f,
                 ccEnabled: Boolean = false,
+                seekRequest: Pair<Int, Double>? = null,
+                onPosition: (Double, Double) -> Unit = { _, _ -> },
                 onWatched: (Clip) -> Unit = {},
                 onAdvance: () -> Unit) {
     val webRef = remember { mutableStateOf<WebView?>(null) }
     val loadedIdRef = remember { mutableStateOf<String?>(null) }
     val advanceState by rememberUpdatedState(onAdvance)
     val watchedState by rememberUpdatedState(onWatched)
+    val positionState by rememberUpdatedState(onPosition)
     val currentClip by rememberUpdatedState(clip)
     val variant = prefs.playerVariant
     // v1.11 fail -> next: advance on every preview error, bounded by
@@ -572,7 +575,7 @@ fun HomePlayer(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                 val container = FrameLayout(context)
                 val web = WebView(context).apply {
                     webRef.value = this
-                    setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                    // Use window's default hardware rendering without forcing a second WebView layer.
                     setBackgroundColor(AndroidColor.BLACK)
                     isFocusable = false
                     isFocusableInTouchMode = false
@@ -623,7 +626,9 @@ fun HomePlayer(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
                         @JavascriptInterface
                         fun onDuration(d: Double) { }
                         @JavascriptInterface
-                        fun onPosition(pos: Double, dur: Double) { }
+                        fun onPosition(pos: Double, dur: Double) {
+                            post { positionState(pos, dur) }
+                        }
                     }, "Android")
                     val host = if (variant == 0)
                         "https://www.youtube.com"
@@ -678,6 +683,16 @@ fun HomePlayer(clip: Clip, prefs: UserPrefs, modifier: Modifier = Modifier,
         val w = webRef.value ?: return@LaunchedEffect
         w.evaluateJavascript(
             "window.desiredRate=$playbackRate;if(window.player&&player.setPlaybackRate){try{player.setPlaybackRate($playbackRate);}catch(x){}}",
+            null,
+        )
+    }
+    // Seek request from the interactive progress bar.
+    LaunchedEffect(seekRequest) {
+        val req = seekRequest ?: return@LaunchedEffect
+        val w = webRef.value ?: return@LaunchedEffect
+        val target = req.second.coerceAtLeast(0.0)
+        w.evaluateJavascript(
+            "if(window.player&&player.seekTo){try{player.seekTo($target,true);}catch(x){}}",
             null,
         )
     }

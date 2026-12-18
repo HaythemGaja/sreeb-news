@@ -448,7 +448,7 @@ fun SreebApp(appActive: Boolean = true) {
             val more = withContext(Dispatchers.Default) {
                 val t0 = System.currentTimeMillis()
                 val m = Logic.categoryQueue(pool, prefsSnap, cat,
-                    System.currentTimeMillis(), limit = 60,
+                    System.currentTimeMillis(), limit = Int.MAX_VALUE,
                     excludeIds = current.map { it.videoId }.toSet())
                 Perf.log("refill-rebuild",
                     System.currentTimeMillis() - t0,
@@ -679,6 +679,19 @@ fun SreebApp(appActive: Boolean = true) {
                             save()
                         }
                     },
+                    allClips = allClips,
+                    onPlayClip = { clip ->
+                        liveMode = false
+                        liveController.maximized = false
+                        liveController.stop()
+                        val idx = queue.indexOfFirst { it.videoId == clip.videoId }
+                        if (idx >= 0) {
+                            heroIdx = idx
+                        } else {
+                            queue = listOf(clip) + queue
+                            heroIdx = 0
+                        }
+                    },
                     liveChannels = live,
                     liveController = liveController,
                     liveMode = liveMode,
@@ -686,7 +699,7 @@ fun SreebApp(appActive: Boolean = true) {
                         liveMode = enable
                         if (enable) {
                             miniActive = false; miniControls = false
-                            liveController.urlMemory = { name -> prefs.liveUrlMemory[name] }
+                            liveController.urlMemory = { key -> prefs.liveUrlMemory[key] }
                             liveController.onUrlWorked = { name, url ->
                                 prefs.liveUrlMemory[name] = url
                                 save()
@@ -889,25 +902,29 @@ fun HomeScreen(
     onRefresh: () -> Unit, onFinishSetup: () -> Unit,
     onConfirmPlace: () -> Unit,
     onClipWatched: (Clip) -> Unit = {},
+    allClips: List<Clip> = emptyList(),
+    onPlayClip: (Clip) -> Unit = {},
     liveChannels: List<LiveChannel> = emptyList(),
     liveController: LiveController? = null,
     liveMode: Boolean = false,
     onToggleLive: (Boolean) -> Unit = {},
     onSavePrefs: () -> Unit = {},
 ) {
-    var clockStr by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
-        val fmt = SimpleDateFormat("h:mm a", Locale.US)
-        while (true) {
-            clockStr = fmt.format(Date())
-            delay(15_000)
-        }
-    }
     var focusedHeadline by remember { mutableStateOf<Headline?>(null) }
-    var playbackSpeed by remember { mutableFloatStateOf(1f) }
+    var playbackSpeed by remember { mutableFloatStateOf(prefs.playbackSpeed.takeIf { it > 0f } ?: 1f) }
+    var ccEnabled by remember { mutableStateOf(prefs.ccEnabled) }
+    var searchMode by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var liveFavOnly by remember { mutableStateOf(false) }
+    var rightRailTab by remember { mutableStateOf("headlines") } // "headlines" | "upnext"
+    var posSec by remember { mutableDoubleStateOf(0.0) }
+    var durSec by remember { mutableDoubleStateOf(0.0) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember { mutableFloatStateOf(0f) }
+    var seekSeq by remember { mutableIntStateOf(0) }
+    var seekTarget by remember { mutableDoubleStateOf(0.0) }
     var lastHeadlineClickKey by remember { mutableStateOf("") }
     var lastHeadlineClickMs by remember { mutableLongStateOf(0L) }
-    var ccEnabled by remember { mutableStateOf(false) }
     val speedOptions = remember { listOf(1f, 1.25f, 1.5f, 2f, 0.75f) }
     fun speedLabel(s: Float): String = when (s) {
         1f -> "1×"
@@ -916,33 +933,33 @@ fun HomeScreen(
         2f -> "2×"
         else -> "0.75×"
     }
+
     val playFocus = remember { FocusRequester() }
+    val prevFocus = remember { FocusRequester() }
     val nextFocus = remember { FocusRequester() }
     val ccFocus = remember { FocusRequester() }
     val speedFocus = remember { FocusRequester() }
     val refreshFocus = remember { FocusRequester() }
-    val extraFocus = remember { FocusRequester() }
-    val liveNavFocus = remember { FocusRequester() }
-    val settingsNavFocus = remember { FocusRequester() }
-    val nowPlayingFocus = remember { FocusRequester() }
+    val fullscreenFocus = remember { FocusRequester() }
     val stageFocus = remember { FocusRequester() }
+    val homeNavFocus = remember { FocusRequester() }
+    val liveNavFocus = remember { FocusRequester() }
+    val recentNavFocus = remember { FocusRequester() }
+    val watchedNavFocus = remember { FocusRequester() }
+    val searchNavFocus = remember { FocusRequester() }
+    val settingsNavFocus = remember { FocusRequester() }
 
-    var lastHeroFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var currentFocus by remember { mutableStateOf("") }
-    fun heroReq(id: String): FocusRequester = when (id) {
-        "home-next" -> nextFocus
-        "home-cc" -> ccFocus
-        "home-speed" -> speedFocus
-        "home-refresh" -> refreshFocus
-        "home-extra" -> extraFocus
-        else -> playFocus
-    }
     val currentFocusState by rememberUpdatedState(currentFocus)
     DisposableEffect(Unit) {
         KeyBus.handler = { code ->
             when {
                 code == KeyEvent.KEYCODE_INFO && focusedHeadline != null -> {
                     onHeadlineInfo(focusedHeadline!!); true
+                }
+                code == KeyEvent.KEYCODE_BACK && searchMode -> {
+                    searchMode = false
+                    true
                 }
                 code == KeyEvent.KEYCODE_BACK && liveMode && liveController?.maximized == true -> {
                     liveController.maximized = false
@@ -959,7 +976,7 @@ fun HomeScreen(
         }
         onDispose { KeyBus.handler = null }
     }
-    var extraAttached by remember { mutableStateOf(false) }
+
     val catRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val attachedCats = remember { mutableStateMapOf<String, Boolean>() }
     var lastFocusedCat by remember { mutableStateOf<String?>(null) }
@@ -967,10 +984,12 @@ fun HomeScreen(
     val attachedHeads = remember { mutableStateMapOf<Int, Boolean>() }
     var lastFocusedHead by remember { mutableIntStateOf(0) }
 
-    val visibleCats = Logic.categories.filter { (id, _) ->
-        id == "all" || id == "recent" || id == "watched" || (counts[id] ?: 0) > 0 || id == category
+    val visibleCats = remember(counts, category) {
+        Logic.categories.filter { (id, _) ->
+            id == "all" || id == "recent" || id == "watched" || (counts[id] ?: 0) > 0 || id == category
+        }
     }
-    val visibleHeadlines = headlines.take(30)
+    val visibleHeadlines = headlines
     val headlineListState = rememberLazyListState()
     val liveListState = rememberLazyListState()
     val restoreIdx = Logic.headlineRestoreIndex(visibleHeadlines, headlineRestore)
@@ -982,167 +1001,127 @@ fun HomeScreen(
         if (attachedCats[category] == true)
             return catRequesters[category] ?: FocusRequester.Default
         val firstId = visibleCats.firstOrNull { attachedCats[it.first] == true }?.first
-            ?: return FocusRequester.Default
-        return catRequesters[firstId] ?: FocusRequester.Default
+            ?: return homeNavFocus
+        return catRequesters[firstId] ?: homeNavFocus
     }
 
     fun resolveHeadFocus(): FocusRequester {
         if (attachedHeads[lastFocusedHead] == true)
             return headRequesters[lastFocusedHead] ?: FocusRequester.Default
         val firstIdx = visibleHeadlines.indices.firstOrNull { attachedHeads[it] == true }
-        return if (firstIdx != null) headRequesters[firstIdx] ?: nowPlayingFocus
-        else if (queue.isNotEmpty()) nowPlayingFocus else playFocus
+        return if (firstIdx != null) headRequesters[firstIdx] ?: playFocus else playFocus
     }
 
     LaunchedEffect(visibleHeadlines.size, category) {
         if (visibleHeadlines.isNotEmpty() && restoreIdx > 0) {
-            try { headlineListState.scrollToItem(restoreIdx + 1) } catch (_: Exception) { }
+            try { headlineListState.scrollToItem(restoreIdx) } catch (_: Exception) { }
         }
         if (restoreHeadlineFocus && visibleHeadlines.isNotEmpty()) {
             lastFocusedHead = restoreIdx
-            delay(150)
+            delay(120)
             try { resolveHeadFocus().requestFocus() } catch (_: Exception) { }
         }
     }
-    // Keep the currently playing clip/headline scrolled into view and focused.
-    LaunchedEffect(playingHeadlineKey, liveMode, visibleHeadlines.size) {
-        if (!liveMode && visibleHeadlines.isNotEmpty()) {
-            val matchIdx = if (playingHeadlineKey.isNotBlank())
-                visibleHeadlines.indexOfFirst { Logic.headlineKey(it) == playingHeadlineKey }
-                else -1
+    LaunchedEffect(playingHeadlineKey, liveMode) {
+        if (!liveMode && playingHeadlineKey.isNotBlank() && visibleHeadlines.isNotEmpty()) {
+            val matchIdx = visibleHeadlines.indexOfFirst { Logic.headlineKey(it) == playingHeadlineKey }
             if (matchIdx >= 0) {
                 lastFocusedHead = matchIdx
-                try { headlineListState.animateScrollToItem(matchIdx + 1) } catch (_: Exception) { }
+                try { headlineListState.scrollToItem(matchIdx) } catch (_: Exception) { }
             }
         }
     }
-    LaunchedEffect(liveMode, liveController?.preview?.name, liveChannels.size) {
+    LaunchedEffect(liveMode, liveController?.preview?.name) {
         if (liveMode && liveChannels.isNotEmpty()) {
             val chIdx = liveChannels.indexOfFirst { it.name == liveController?.preview?.name }
             if (chIdx >= 0) {
-                try { liveListState.animateScrollToItem(chIdx) } catch (_: Exception) { }
+                try { liveListState.scrollToItem(chIdx) } catch (_: Exception) { }
             }
         }
     }
     LaunchedEffect(Unit) {
         repeat(6) {
             if (currentFocus.isNotEmpty()) return@LaunchedEffect
-            try {
-                if (queue.isNotEmpty()) nowPlayingFocus.requestFocus()
-                else playFocus.requestFocus()
-            } catch (_: Exception) { }
+            try { playFocus.requestFocus() } catch (_: Exception) { }
             delay(120)
         }
     }
 
     val safeIdx = heroIdx.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
     val hero = queue.getOrNull(safeIdx)
+    val upNextListState = rememberLazyListState()
+    val displayedLiveChannels = remember(liveChannels, liveFavOnly, prefs.favLive.size) {
+        if (liveFavOnly) liveChannels.filter { Logic.normalizeLiveName(it.name) in prefs.favLive }
+        else liveChannels
+    }
+    LaunchedEffect(hero?.videoId) {
+        posSec = 0.0
+        durSec = 0.0
+        isScrubbing = false
+        scrubValue = 0f
+    }
     fun heroAdvance() {
         if (queue.isEmpty()) return
         if (safeIdx + 2 >= queue.size) onNeedMore()
         val next = Logic.heroNextIndex(safeIdx, queue.size)
         if (next >= 0) {
             onHeroIdx(next)
-            Log.i("SreebPlayer",
-                "hero continuous advance category=$category " +
-                    "index=$next queue=${queue.size}")
+            Log.i("SreebPlayer", "continuous advance category=$category index=$next queue=${queue.size}")
         }
+    }
+    fun heroPrev() {
+        if (queue.isEmpty()) return
+        val prev = (safeIdx - 1).mod(queue.size)
+        onHeroIdx(prev)
     }
     LaunchedEffect(queue.size) {
         if (heroIdx >= queue.size && queue.isNotEmpty()) onHeroIdx(0)
     }
 
     Box(Modifier.fillMaxSize().background(Noir.Ink)) {
-
         Row(Modifier.fillMaxSize()) {
-            // ---------------- Left Navigation Rail (Haystack-style + Noir & Gold) ----------------
+            // ---------------- Left Slender Nav Rail (Concept 01) ----------------
             Column(
-                Modifier.width(218.dp).fillMaxHeight()
-                    .background(Color(0xE80B0908))
+                Modifier.width(164.dp).fillMaxHeight()
+                    .background(Color(0xFF0A0E13))
                     .border(width = 1.dp, color = Noir.Line)
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                    .padding(horizontal = 12.dp, vertical = 16.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Sreeb", color = Noir.Ivory, fontFamily = Noir.Serif,
-                        fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.width(6.dp))
-                    Text("سريب", color = Noir.Gold, fontSize = 16.sp,
-                        fontWeight = FontWeight.Medium)
+                // Top avatar badge
+                Box(
+                    Modifier.size(34.dp)
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(Noir.Panel)
+                        .border(1.dp, Noir.LineLight, RoundedCornerShape(17.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        prefs.city.firstOrNull()?.uppercase() ?: "S",
+                        color = Noir.Ivory, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Spacer(Modifier.height(22.dp))
+
+                FanousButton(
+                    "⌂  Home",
+                    selected = (!liveMode && category == "all"),
+                    compact = true,
+                    focusName = "nav-home",
+                    modifier = Modifier.fillMaxWidth()
+                        .focusRequester(homeNavFocus)
+                        .onFocusChanged { if (it.isFocused) currentFocus = "nav-home" }
+                        .focusProperties {
+                            right = stageFocus
+                            down = liveNavFocus
+                        },
+                ) {
+                    searchMode = false
+                    if (liveMode) onToggleLive(false)
+                    onCategory("all")
                 }
                 Spacer(Modifier.height(6.dp))
-                Row(
-                    Modifier.fillMaxWidth()
-                        .frostSurface(Noir.ButtonRadius, baseColor = Noir.GlassSmoke)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            prefs.city.ifBlank { "Location" },
-                            color = Noir.Ivory, fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (clockStr.isNotEmpty())
-                            Text(clockStr, color = Noir.Muted, fontSize = 11.sp)
-                    }
-                    if (weather != null) {
-                        Text(
-                            "${(weather.tempC * 9 / 5 + 32).toInt()}°F",
-                            color = Noir.GoldLight, fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-
-                LazyColumn(
-                    Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    itemsIndexed(visibleCats, key = { _, it -> it.first }) { catIdx, (id, label) ->
-                        val catReq = catRequesters.getOrPut(id) { FocusRequester() }
-                        DisposableEffect(id) {
-                            attachedCats[id] = true
-                            onDispose { attachedCats.remove(id) }
-                        }
-                        val displayLabel = if (id == "all") "My Headlines" else label
-                        val activePrefix = if (id == category) "▸ " else ""
-                        val count = counts[id] ?: 0
-                        FanousButton(
-                            "$activePrefix$displayLabel" + if (count > 0) "  $count" else "",
-                            primary = (!liveMode && id == category),
-                            selected = (!liveMode && id == category),
-                            compact = true,
-                            focusName = "category-$id",
-                            modifier = Modifier.fillMaxWidth()
-                                .focusRequester(catReq)
-                                .onFocusChanged {
-                                    if (it.isFocused) {
-                                        lastFocusedCat = id
-                                        currentFocus = "category-$id"
-                                    }
-                                }
-                                .focusProperties {
-                                    if (catIdx == 0) up = catReq
-                                    right = lastHeroFocus ?: playFocus
-                                    if (catIdx == visibleCats.lastIndex) down = liveNavFocus
-                                },
-                        ) {
-                            if (liveMode) onToggleLive(false)
-                            onCategory(id)
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Box(Modifier.fillMaxWidth().height(1.dp).background(Noir.Line))
-                Spacer(Modifier.height(8.dp))
                 FanousButton(
-                    (if (liveMode) "▸ " else "• ") + "Live TV" +
-                        if (liveChannels.isNotEmpty()) "  ${liveChannels.size}" else "",
-                    primary = liveMode,
+                    "📺  Live TV",
                     selected = liveMode,
                     compact = true,
                     focusName = "tab-live",
@@ -1150,329 +1129,254 @@ fun HomeScreen(
                         .focusRequester(liveNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "tab-live" }
                         .focusProperties {
-                            right = lastHeroFocus ?: playFocus
+                            up = homeNavFocus
+                            right = stageFocus
+                            down = recentNavFocus
+                        },
+                ) { searchMode = false; onToggleLive(true) }
+                Spacer(Modifier.height(6.dp))
+                FanousButton(
+                    "▶  Recent",
+                    selected = (!liveMode && category == "recent"),
+                    compact = true,
+                    focusName = "nav-recent",
+                    modifier = Modifier.fillMaxWidth()
+                        .focusRequester(recentNavFocus)
+                        .onFocusChanged { if (it.isFocused) currentFocus = "nav-recent" }
+                        .focusProperties {
+                            up = liveNavFocus
+                            right = stageFocus
+                            down = watchedNavFocus
+                        },
+                ) {
+                    searchMode = false
+                    if (liveMode) onToggleLive(false)
+                    onCategory("recent")
+                }
+                Spacer(Modifier.height(6.dp))
+                FanousButton(
+                    "☰  Watched",
+                    selected = (!searchMode && !liveMode && category == "watched"),
+                    compact = true,
+                    focusName = "nav-watched",
+                    modifier = Modifier.fillMaxWidth()
+                        .focusRequester(watchedNavFocus)
+                        .onFocusChanged { if (it.isFocused) currentFocus = "nav-watched" }
+                        .focusProperties {
+                            up = recentNavFocus
+                            right = stageFocus
+                            down = searchNavFocus
+                        },
+                ) {
+                    searchMode = false
+                    if (liveMode) onToggleLive(false)
+                    onCategory("watched")
+                }
+                Spacer(Modifier.height(6.dp))
+                FanousButton(
+                    "🔍  Search",
+                    selected = searchMode,
+                    compact = true,
+                    focusName = "nav-search",
+                    modifier = Modifier.fillMaxWidth()
+                        .focusRequester(searchNavFocus)
+                        .onFocusChanged { if (it.isFocused) currentFocus = "nav-search" }
+                        .focusProperties {
+                            up = watchedNavFocus
+                            right = stageFocus
                             down = settingsNavFocus
                         },
-                ) { onToggleLive(true) }
-                Spacer(Modifier.height(4.dp))
+                ) { searchMode = !searchMode }
+
+                Spacer(Modifier.weight(1f))
                 FanousButton(
-                    "⚙ Settings",
+                    "⚙  Settings",
                     compact = true,
                     focusName = "tab-settings",
                     modifier = Modifier.fillMaxWidth()
                         .focusRequester(settingsNavFocus)
                         .onFocusChanged { if (it.isFocused) currentFocus = "tab-settings" }
                         .focusProperties {
-                            up = liveNavFocus
-                            right = lastHeroFocus ?: playFocus
+                            up = searchNavFocus
+                            right = playFocus
                             down = settingsNavFocus
                         },
                 ) { onTab(Screen.SETTINGS) }
             }
 
-            // ---------------- Right Main Content: Top Strip + Large Single Player ----------------
+            // ---------------- Main Right Area: Top Pill Bar + Center Player + Right Feed ----------------
             Column(
                 Modifier.weight(1f).fillMaxHeight()
-                    .padding(start = 16.dp, end = 18.dp, top = 12.dp, bottom = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                if (loading) LinearProgressIndicator(
-                    Modifier.fillMaxWidth().padding(bottom = 4.dp).height(2.dp),
-                    color = Noir.Gold, trackColor = Noir.Line)
-                if (statusMsg.isNotEmpty())
-                    Text(statusMsg, color = Noir.GoldLight, fontSize = 12.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(bottom = 4.dp))
-
-                // Top horizontal strip: live TV channels in Live mode, or NOW PLAYING + headlines in news feed.
-                if (liveMode) {
-                    LazyRow(
-                        Modifier.fillMaxWidth().height(92.dp),
-                        state = liveListState,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        itemsIndexed(liveChannels, key = { i, ch -> "${ch.name}_$i" }) { chIdx, ch ->
-                            val isActiveCh = liveController?.preview?.name == ch.name
-                            val isFav = Logic.normalizeLiveName(ch.name) in prefs.favLive
-                            ArtCard(
-                                Modifier.width(210.dp).fillMaxHeight()
-                                    .border(
-                                        if (isActiveCh) 2.5.dp else 0.dp,
-                                        if (isActiveCh) Noir.GoldLight else Color.Transparent,
-                                        RoundedCornerShape(Noir.CardRadius),
-                                    )
-                                    .focusProperties {
-                                        down = stageFocus
-                                        if (chIdx == 0) left = resolveCatFocus()
-                                    },
-                                onClick = { liveController?.play(ch) },
-                                focusName = "live-ch-$chIdx",
-                            ) {
-                                Box(Modifier.fillMaxSize().background(Noir.Panel)) {
-                                    ChannelLogo(
-                                        ch.name, ch.logo,
-                                        Modifier.align(Alignment.CenterEnd)
-                                            .padding(end = 10.dp, bottom = 14.dp)
-                                            .size(44.dp),
-                                        initialSize = 18.sp,
-                                    )
-                                    BottomScrim()
-                                    Column(
-                                        Modifier.align(Alignment.BottomStart)
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    ) {
-                                        Text(
-                                            (if (isActiveCh) "● LIVE  ·  " else "CH ${chIdx + 1}  ·  ") +
-                                                (if (isFav) "★ " else "") + ch.country.uppercase(),
-                                            color = if (isActiveCh) Noir.GoldLight else Noir.Muted,
-                                            fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                        )
-                                        Text(
-                                            ch.name, color = Noir.Ivory, fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else LazyRow(
-                    Modifier.fillMaxWidth().height(92.dp),
-                    state = headlineListState,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                // Top bar: rounded category pills on left, location/weather/brand on right
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (hero != null) {
-                        item(key = "now_playing_card") {
-                            ArtCard(
-                                Modifier.width(230.dp).fillMaxHeight()
-                                    .focusRequester(nowPlayingFocus)
-                                    .border(2.5.dp, Noir.GoldLight, RoundedCornerShape(Noir.CardRadius))
+                    LazyRow(
+                        Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        itemsIndexed(visibleCats, key = { _, it -> it.first }) { catIdx, (id, label) ->
+                            val catReq = catRequesters.getOrPut(id) { FocusRequester() }
+                            DisposableEffect(id) {
+                                attachedCats[id] = true
+                                onDispose { attachedCats.remove(id) }
+                            }
+                            val isActive = !liveMode && id == category
+                            val chipLabel = when (id) {
+                                "all" -> "All"
+                                "recent" -> "Recent"
+                                "watched" -> "Watched History"
+                                else -> label
+                            }
+                            FanousButton(
+                                chipLabel,
+                                selected = isActive,
+                                compact = true,
+                                focusName = "category-$id",
+                                modifier = Modifier
+                                    .focusRequester(catReq)
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            lastFocusedCat = id
+                                            currentFocus = "category-$id"
+                                        }
+                                    }
                                     .focusProperties {
-                                        left = resolveCatFocus()
-                                        down = lastHeroFocus ?: playFocus
-                                        right = if (visibleHeadlines.isNotEmpty())
-                                            resolveHeadFocus()
-                                            else if (queue.isNotEmpty()) nowPlayingFocus else playFocus
+                                        if (catIdx == 0) left = homeNavFocus
+                                        down = stageFocus
                                     },
-                                onClick = { onPlayNewscast(safeIdx) },
-                                focusName = "home-now-playing",
-                                onFocus = { f ->
-                                    if (f) currentFocus = "home-now-playing"
-                                },
                             ) {
-                                if (hero.thumb.isNotBlank())
-                                    NetImage(hero.thumb, Modifier.fillMaxSize())
-                                else InitialArt(hero.sourceName, Modifier.fillMaxSize())
-                                Box(Modifier.fillMaxSize().background(Color(0x660E0C0B)))
-                                if (hero.videoId in prefs.watched) {
-                                    Text(
-                                        "✓ WATCHED",
-                                        color = Noir.GoldLight, fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
-                                        modifier = Modifier.align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                            .background(Color(0xCC0E0C0B), RoundedCornerShape(4.dp))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
-                                }
-                                Column(
-                                    Modifier.align(Alignment.BottomStart)
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                ) {
-                                    Text(
-                                        hero.sourceName.uppercase(),
-                                        color = Noir.GoldLight, fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = Logic.spacedFor(hero.sourceName, 1.5f).sp,
-                                        maxLines = 1,
-                                    )
-                                    Text(
-                                        "▶ NOW PLAYING",
-                                        color = Noir.GoldLight, fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 1.4.sp,
-                                        maxLines = 1,
-                                    )
-                                }
+                                searchMode = false
+                                if (liveMode) onToggleLive(false)
+                                onCategory(id)
                             }
                         }
                     }
-                    if (visibleHeadlines.isEmpty()) {
-                        item(key = "headlines_empty") {
-                            Box(
-                                Modifier.width(320.dp).fillMaxHeight()
-                                    .frostSurface(Noir.CardRadius, baseColor = Noir.Smoke)
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                contentAlignment = Alignment.CenterStart,
-                            ) {
-                                Text(
-                                    if (loading) "Loading headlines…"
-                                    else "No ${Logic.categoryLabel(category)} headlines right now — try My Headlines or Refresh.",
-                                    color = Noir.Muted, fontSize = 13.sp,
-                                    lineHeight = 17.sp, maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        prefs.city.ifBlank { "" },
+                        color = Noir.IvorySoft, fontSize = 13.sp, maxLines = 1,
+                    )
+                    if (weather != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "${(weather.tempC * 9 / 5 + 32).toInt()}°F",
+                            color = Noir.Ivory, fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold, maxLines = 1,
+                        )
                     }
-                    itemsIndexed(visibleHeadlines) { idx, h ->
-                        val headReq = headRequesters.getOrPut(idx) { FocusRequester() }
-                        DisposableEffect(idx) {
-                            attachedHeads[idx] = true
-                            onDispose { attachedHeads.remove(idx) }
-                        }
-                        ArtCard(
-                            Modifier.width(248.dp).fillMaxHeight()
-                                .focusRequester(headReq)
-                                .focusProperties {
-                                    down = lastHeroFocus ?: playFocus
-                                    if (idx == 0) left = if (hero != null) nowPlayingFocus else resolveCatFocus()
-                                    if (idx == visibleHeadlines.lastIndex) right = headReq
-                                },
-                            onClick = {
-                                val key = Logic.headlineKey(h)
-                                val now = System.currentTimeMillis()
-                                val isDoubleClick = (key == lastHeadlineClickKey && now - lastHeadlineClickMs < 650L)
-                                lastHeadlineClickKey = key
-                                lastHeadlineClickMs = now
-                                if (isDoubleClick && hero != null) {
-                                    onPlayNewscast(safeIdx)
-                                } else {
-                                    onHeadline(h)
-                                }
-                            },
-                            focusName = "headline-$idx",
-                            onFocus = { f ->
-                                if (f) {
-                                    focusedHeadline = h
-                                    lastFocusedHead = idx
-                                    currentFocus = "headline-$idx"
-                                    onHeadlineFocused(h, idx)
-                                }
-                            },
-                        ) {
-                            val isPlayingHeadline =
-                                playingHeadlineKey.isNotBlank() &&
-                                Logic.headlineKey(h) == playingHeadlineKey
-                            if (isPlayingHeadline) Box(
-                                Modifier.fillMaxSize()
-                                    .background(Noir.Gold.copy(alpha = 0.16f))
-                                    .border(2.5.dp, Noir.GoldLight, RoundedCornerShape(Noir.CardRadius)))
-                            if (h.thumb.isNotBlank())
-                                NetImage(h.thumb, Modifier.fillMaxSize())
-                            else InitialArt(h.source, Modifier.fillMaxSize())
-                            BottomScrim()
-                            Column(
-                                Modifier.align(Alignment.BottomStart)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                if (isPlayingHeadline) Text("▶ PLAYING",
-                                    color = Noir.GoldLight, fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-                                Text(h.source.uppercase(), color = Noir.GoldLight,
-                                    fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = Logic.spacedFor(h.source, 1.5f).sp,
-                                    maxLines = 1)
-                                Text(h.title, color = Noir.Ivory, fontSize = 13.sp,
-                                    lineHeight = 16.sp, maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        "Sreeb",
+                        color = Noir.Ivory, fontFamily = Noir.Serif,
+                        fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                    )
                 }
+
+                if (loading) LinearProgressIndicator(
+                    Modifier.fillMaxWidth().padding(top = 6.dp).height(2.dp),
+                    color = Noir.Gold, trackColor = Noir.Line,
+                )
+                if (statusMsg.isNotEmpty()) Text(
+                    statusMsg, color = Noir.GoldLight, fontSize = 12.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
 
                 Spacer(Modifier.height(10.dp))
 
-                // Main single video stage: auto-plays; clicking opens full-screen; failures move to next.
-                var stageFocused by remember { mutableStateOf(false) }
-                Box(
-                    Modifier.weight(1f).fillMaxWidth()
-                        .focusRequester(stageFocus)
-                        .fanousFocus(stageFocused, Noir.CardRadius)
-                        .clip(RoundedCornerShape(Noir.CardRadius))
-                        .border(1.5.dp, if (stageFocused) Noir.GoldLight else Noir.Gold.copy(alpha = 0.72f),
-                            RoundedCornerShape(Noir.CardRadius))
-                        .background(Noir.Panel)
-                        .onFocusChanged {
-                            stageFocused = it.isFocused
-                            if (it.isFocused) currentFocus = "home-stage"
-                        }
-                        .focusable()
-                        .focusProperties {
-                            up = resolveHeadFocus()
-                            down = playFocus
-                            left = resolveCatFocus()
-                            right = stageFocus
-                        }
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
-                            if (liveMode) {
-                                if (liveController?.preview != null) liveController.maximized = true
-                            } else if (hero != null) onPlayNewscast(safeIdx)
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (liveMode && liveController != null) {
-                        if (liveController.preview != null && !liveController.maximized) LiveSurface(liveController)
-                        else InitialArt("Live TV", Modifier.fillMaxSize())
-                    } else if (hero != null)
-                        HomePlayer(hero, prefs, Modifier.fillMaxSize(),
-                            appActive = appActive, queueSize = queue.size,
-                            muted = false, playbackRate = playbackSpeed,
-                            ccEnabled = ccEnabled,
-                            onWatched = onClipWatched) {
-                            heroAdvance()
-                        }
-                    else InitialArt("Sreeb", Modifier.fillMaxSize())
-                    if (!liveMode && hero != null && hero.videoId in prefs.watched) {
-                        Text(
-                            "✓ WATCHED",
-                            color = Noir.GoldLight, fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp,
-                            modifier = Modifier.align(Alignment.TopStart)
-                                .padding(10.dp)
-                                .background(Color(0xCC0E0C0B), RoundedCornerShape(Noir.ButtonRadius))
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                    if (stageFocused && hero != null) {
-                        Text(
-                            "Press OK for full screen",
-                            color = Noir.GoldLight, fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.align(Alignment.TopEnd)
-                                .padding(10.dp)
-                                .background(Color(0xCC0E0C0B), RoundedCornerShape(Noir.ButtonRadius))
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                // Compact control bar beneath the video stage
+                // Split body: Large cinematic video stage (center) + Vertical headline/channel cards (right)
                 Row(
-                    Modifier.fillMaxWidth()
-                        .frostSurface(Noir.ButtonRadius, baseColor = Noir.Smoke)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Column(Modifier.weight(1f)) {
+                    // -------- Center Cinematic Player Column --------
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        var stageFocused by remember { mutableStateOf(false) }
+                        Box(
+                            Modifier.weight(1f).fillMaxWidth()
+                                .focusRequester(stageFocus)
+                                .border(
+                                    if (stageFocused) 2.dp else 1.dp,
+                                    if (stageFocused) Noir.GoldLight else Noir.Line,
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .background(Color.Black)
+                                .onFocusChanged {
+                                    stageFocused = it.isFocused
+                                    if (it.isFocused) currentFocus = "home-stage"
+                                }
+                                .focusable()
+                                .focusProperties {
+                                    up = resolveCatFocus()
+                                    down = playFocus
+                                    left = homeNavFocus
+                                    right = resolveHeadFocus()
+                                }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    if (liveMode) {
+                                        if (liveController?.preview != null) liveController.maximized = true
+                                    } else if (hero != null) onPlayNewscast(safeIdx)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (liveMode && liveController != null) {
+                                if (liveController.preview != null && !liveController.maximized) {
+                                    LiveSurface(liveController)
+                                } else {
+                                    InitialArt("Live TV", Modifier.fillMaxSize())
+                                }
+                            } else if (hero != null) {
+                                HomePlayer(
+                                    hero, prefs, Modifier.fillMaxSize(),
+                                    appActive = appActive, queueSize = queue.size,
+                                    muted = false, playbackRate = playbackSpeed,
+                                    ccEnabled = ccEnabled,
+                                    seekRequest = if (seekSeq > 0) (seekSeq to seekTarget) else null,
+                                    onPosition = { pSec, dSec ->
+                                        if (!isScrubbing && pSec >= 0.0) posSec = pSec
+                                        if (dSec > 0.0) durSec = dSec
+                                    },
+                                    onWatched = onClipWatched,
+                                ) { heroAdvance() }
+                            } else {
+                                InitialArt("Sreeb", Modifier.fillMaxSize())
+                            }
+
+                            if (!liveMode && hero != null && hero.videoId in prefs.watched) {
+                                Text(
+                                    "✓ WATCHED",
+                                    color = Noir.GoldLight, fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
+                                    modifier = Modifier.align(Alignment.TopStart)
+                                        .padding(10.dp)
+                                        .background(Color(0xCC0D1117), RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+
+                        // Cinematic title + meta + transport strip beneath the player
+                        Spacer(Modifier.height(10.dp))
                         Text(
-                            if (liveMode) liveController?.preview?.name ?: "Select a live channel above"
-                            else hero?.title ?: if (loading) "Fetching your clips…"
-                                else "No clips yet — press Refresh",
-                            fontFamily = Noir.Serif, fontSize = 17.sp, lineHeight = 20.sp,
-                            fontWeight = FontWeight.SemiBold, color = Noir.Ivory,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            if (liveMode) liveController?.preview?.name ?: "Select a live channel"
+                            else hero?.title ?: if (loading) "Fetching your clips…" else "No clips yet — press Refresh",
+                            color = Noir.Ivory, fontSize = 20.sp, lineHeight = 24.sp,
+                            fontWeight = FontWeight.Bold, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             if (liveMode) {
                                 val ch = liveController?.preview
-                                if (ch != null) "● LIVE  ·  ${ch.country.uppercase()}" +
+                                if (ch != null) "● LIVE  ·  ${ch.country}" +
                                     (if (liveController.muted) "  ·  Muted" else "")
                                 else "${liveChannels.size} channels available"
                             } else if (hero != null) {
@@ -1480,162 +1384,617 @@ fun HomeScreen(
                                 hero.sourceName +
                                     (if (age.isNotEmpty()) "  ·  $age" else "") +
                                     (if (hero.videoId in prefs.watched) "  ·  ✓ Watched" else "") +
-                                    "  ·  clip ${safeIdx + 1} of ${queue.size} ∞" +
-                                    "  ·  ${Logic.categoryLabel(category)}"
+                                    "  ·  ${safeIdx + 1} / ${queue.size}"
                             } else diag,
-                            color = Noir.IvorySoft, fontSize = 12.sp,
+                            color = Noir.Muted, fontSize = 13.sp,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    val hasExtra = !prefs.setupDone || !prefs.placeConfirmed
-                    Row(
-                        Modifier.onFocusChanged { /* tracked per button */ },
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FanousButton("▶ Play", primary = true, compact = true,
-                            focusName = "home-play",
-                            modifier = Modifier
-                                .focusRequester(playFocus)
-                                .onFocusChanged {
-                                    if (it.isFocused) {
-                                        lastHeroFocus = playFocus
-                                        currentFocus = "home-play"
-                                    }
-                                }
-                                .focusProperties {
-                                    up = stageFocus
-                                    down = playFocus
-                                    left = resolveCatFocus()
-                                    right = heroReq(Logic.homeButtonNeighbor("home-play", 1, hasExtra, liveMode))
-                                }) {
-                            if (liveMode && liveController?.preview != null)
-                                liveController.maximized = true
-                            else onPlayNewscast(safeIdx)
-                        }
-                        FanousButton("Next", compact = true, focusName = "home-next",
-                            modifier = Modifier
-                                .focusRequester(nextFocus)
-                                .onFocusChanged {
-                                    if (it.isFocused) {
-                                        lastHeroFocus = nextFocus
-                                        currentFocus = "home-next"
-                                    }
-                                }
-                                .focusProperties {
-                                    up = stageFocus
-                                    down = nextFocus
-                                    left = heroReq(Logic.homeButtonNeighbor("home-next", -1, hasExtra, liveMode))
-                                    right = heroReq(Logic.homeButtonNeighbor("home-next", 1, hasExtra, liveMode))
-                                }) {
-                            if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
-                                val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
-                                val nextIdx = (curIdx + 1).mod(liveChannels.size)
-                                liveController.play(liveChannels[nextIdx])
-                            } else heroAdvance()
-                        }
-                        if (!liveMode) {
-                            FanousButton(
-                                "CC",
-                                selected = ccEnabled,
-                                compact = true,
-                                focusName = "home-cc",
-                                modifier = Modifier
-                                    .focusRequester(ccFocus)
-                                    .onFocusChanged {
-                                        if (it.isFocused) {
-                                            lastHeroFocus = ccFocus
-                                            currentFocus = "home-cc"
-                                        }
-                                    }
-                                    .focusProperties {
-                                        up = stageFocus
-                                        down = ccFocus
-                                        left = heroReq(Logic.homeButtonNeighbor("home-cc", -1, hasExtra, liveMode))
-                                        right = heroReq(Logic.homeButtonNeighbor("home-cc", 1, hasExtra, liveMode))
-                                    },
-                            ) { ccEnabled = !ccEnabled }
-                            FanousButton(
-                                speedLabel(playbackSpeed),
-                                compact = true,
-                                focusName = "home-speed",
-                                modifier = Modifier
-                                    .focusRequester(speedFocus)
-                                    .onFocusChanged {
-                                        if (it.isFocused) {
-                                            lastHeroFocus = speedFocus
-                                            currentFocus = "home-speed"
-                                        }
-                                    }
-                                    .focusProperties {
-                                        up = stageFocus
-                                        down = speedFocus
-                                        left = heroReq(Logic.homeButtonNeighbor("home-speed", -1, hasExtra, liveMode))
-                                        right = heroReq(Logic.homeButtonNeighbor("home-speed", 1, hasExtra, liveMode))
-                                    },
+                        if (!liveMode && hero != null) {
+                            Spacer(Modifier.height(6.dp))
+                            val maxDur = durSec.toFloat().coerceAtLeast(1f)
+                            val sliderVal = (if (isScrubbing) scrubValue else posSec.toFloat()).coerceIn(0f, maxDur)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val nextIdx = (speedOptions.indexOf(playbackSpeed) + 1) % speedOptions.size
-                                playbackSpeed = speedOptions[nextIdx]
+                                Text(
+                                    Logic.formatClock(if (isScrubbing) scrubValue.toDouble() else posSec),
+                                    color = Noir.Muted, fontSize = 11.sp,
+                                    modifier = Modifier.width(42.dp),
+                                )
+                                Slider(
+                                    value = sliderVal,
+                                    onValueChange = { v ->
+                                        isScrubbing = true
+                                        scrubValue = v
+                                    },
+                                    onValueChangeFinished = {
+                                        val target = scrubValue.toDouble().coerceAtLeast(0.0)
+                                        posSec = target
+                                        isScrubbing = false
+                                        seekTarget = target
+                                        seekSeq++
+                                    },
+                                    valueRange = 0f..maxDur,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Noir.Ivory,
+                                        activeTrackColor = Noir.Gold,
+                                        inactiveTrackColor = Noir.LineLight,
+                                    ),
+                                    modifier = Modifier.weight(1f).height(20.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (durSec > 0.0) Logic.formatClock(durSec) else "--:--",
+                                    color = Noir.Muted, fontSize = 11.sp,
+                                    modifier = Modifier.width(42.dp),
+                                )
                             }
                         }
-                        FanousButton("⟳", compact = true, focusName = "home-refresh",
-                            modifier = Modifier
-                                .focusRequester(refreshFocus)
-                                .onFocusChanged {
-                                    if (it.isFocused) {
-                                        lastHeroFocus = refreshFocus
-                                        currentFocus = "home-refresh"
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FanousButton("⏮", compact = true, focusName = "home-prev",
+                                    modifier = Modifier.focusRequester(prevFocus)
+                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-prev" }
+                                        .focusProperties { up = stageFocus; left = homeNavFocus; right = playFocus }) {
+                                    if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
+                                        val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
+                                        val prevIdx = (curIdx - 1).mod(liveChannels.size)
+                                        liveController.play(liveChannels[prevIdx])
+                                    } else heroPrev()
+                                }
+                                FanousButton(
+                                    "▶",
+                                    primary = true,
+                                    compact = true,
+                                    focusName = "home-play",
+                                    modifier = Modifier
+                                        .focusRequester(playFocus)
+                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-play" }
+                                        .focusProperties {
+                                            up = stageFocus
+                                            down = playFocus
+                                            left = prevFocus
+                                            right = nextFocus
+                                        },
+                                ) {
+                                    if (liveMode && liveController?.preview != null)
+                                        liveController.maximized = true
+                                    else onPlayNewscast(safeIdx)
+                                }
+                                FanousButton(
+                                    "⏭",
+                                    compact = true,
+                                    focusName = "home-next",
+                                    modifier = Modifier
+                                        .focusRequester(nextFocus)
+                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-next" }
+                                        .focusProperties {
+                                            up = stageFocus
+                                            left = playFocus
+                                            right = if (liveMode) refreshFocus else ccFocus
+                                        },
+                                ) {
+                                    if (liveMode && liveController != null && liveChannels.isNotEmpty()) {
+                                        val curIdx = liveChannels.indexOfFirst { it.name == liveController.preview?.name }
+                                        val nextIdx = (curIdx + 1).mod(liveChannels.size)
+                                        liveController.play(liveChannels[nextIdx])
+                                    } else heroAdvance()
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (!liveMode) {
+                                    FanousButton(
+                                        "CC",
+                                        selected = ccEnabled,
+                                        compact = true,
+                                        focusName = "home-cc",
+                                        modifier = Modifier.focusRequester(ccFocus)
+                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-cc" }
+                                            .focusProperties { up = stageFocus; left = nextFocus; right = speedFocus },
+                                    ) {
+                                        ccEnabled = !ccEnabled
+                                        prefs.ccEnabled = ccEnabled
+                                        onSavePrefs()
+                                    }
+                                    FanousButton(
+                                        speedLabel(playbackSpeed),
+                                        compact = true,
+                                        focusName = "home-speed",
+                                        modifier = Modifier.focusRequester(speedFocus)
+                                            .onFocusChanged { if (it.isFocused) currentFocus = "home-speed" }
+                                            .focusProperties { up = stageFocus; left = ccFocus; right = refreshFocus },
+                                    ) {
+                                        val nIdx = (speedOptions.indexOf(playbackSpeed) + 1) % speedOptions.size
+                                        playbackSpeed = speedOptions[nIdx]
+                                        prefs.playbackSpeed = playbackSpeed
+                                        onSavePrefs()
                                     }
                                 }
-                                .focusProperties {
-                                    up = stageFocus
-                                    down = refreshFocus
-                                    left = heroReq(Logic.homeButtonNeighbor("home-refresh", -1, hasExtra, liveMode))
-                                    right = if (hasExtra && extraAttached)
-                                        heroReq(Logic.homeButtonNeighbor("home-refresh", 1, hasExtra, liveMode))
-                                        else refreshFocus
-                                }) { onRefresh() }
-                        if (!prefs.setupDone) {
-                            DisposableEffect("finishSetup") {
-                                extraAttached = true
-                                onDispose { extraAttached = false }
+                                FanousButton(
+                                    "⟳",
+                                    compact = true,
+                                    focusName = "home-refresh",
+                                    modifier = Modifier.focusRequester(refreshFocus)
+                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-refresh" }
+                                        .focusProperties {
+                                            up = stageFocus
+                                            left = if (liveMode) nextFocus else speedFocus
+                                            right = fullscreenFocus
+                                        },
+                                ) { onRefresh() }
+                                FanousButton("⛶", compact = true, focusName = "home-fullscreen",
+                                    modifier = Modifier.focusRequester(fullscreenFocus)
+                                        .onFocusChanged { if (it.isFocused) currentFocus = "home-fullscreen" }
+                                        .focusProperties { up = stageFocus; left = refreshFocus; right = resolveHeadFocus() }) {
+                                    if (liveMode && liveController?.preview != null)
+                                        liveController.maximized = true
+                                    else if (hero != null) onPlayNewscast(safeIdx)
+                                }
                             }
-                            FanousButton("Setup", compact = true, focusName = "home-extra",
-                                modifier = Modifier
-                                    .focusRequester(extraFocus)
-                                    .onFocusChanged {
-                                        if (it.isFocused) {
-                                            lastHeroFocus = extraFocus
-                                            currentFocus = "home-extra"
+                        }
+                    }
+
+                    // -------- Right Vertical Headline / Up Next / Channel Card Rail --------
+                    if (liveMode) {
+                        Column(Modifier.width(292.dp).fillMaxHeight()) {
+                            val favCount = remember(liveChannels, prefs.favLive.size) {
+                                liveChannels.count { Logic.normalizeLiveName(it.name) in prefs.favLive }
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FanousButton(
+                                    "All (${liveChannels.size})",
+                                    selected = !liveFavOnly,
+                                    compact = true,
+                                    focusName = "live-filter-all",
+                                    modifier = Modifier.weight(1f),
+                                ) { liveFavOnly = false }
+                                FanousButton(
+                                    "★ Favorites ($favCount)",
+                                    selected = liveFavOnly,
+                                    compact = true,
+                                    focusName = "live-filter-fav",
+                                    modifier = Modifier.weight(1f),
+                                ) { liveFavOnly = true }
+                            }
+                            if (liveFavOnly && displayedLiveChannels.isEmpty()) {
+                                Box(
+                                    Modifier.weight(1f).fillMaxWidth()
+                                        .background(Noir.Panel, RoundedCornerShape(Noir.CardRadius))
+                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius))
+                                        .padding(16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        "No favorite channels yet. Star a channel in fullscreen Live TV.",
+                                        color = Noir.Muted, fontSize = 13.sp,
+                                    )
+                                }
+                            } else {
+                                LazyColumn(
+                                    Modifier.weight(1f).fillMaxWidth(),
+                                    state = liveListState,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    itemsIndexed(displayedLiveChannels, key = { i, ch -> "${ch.name}_$i" }) { chIdx, ch ->
+                                        val isActiveCh = liveController?.preview?.name == ch.name
+                                        val isFav = Logic.normalizeLiveName(ch.name) in prefs.favLive
+                                        ArtCard(
+                                            Modifier.fillMaxWidth().height(92.dp)
+                                                .border(
+                                                    if (isActiveCh) 2.dp else 1.dp,
+                                                    if (isActiveCh) Noir.GoldLight else Noir.Line,
+                                                    RoundedCornerShape(Noir.CardRadius),
+                                                )
+                                                .focusProperties {
+                                                    left = stageFocus
+                                                    if (chIdx == 0) up = resolveCatFocus()
+                                                },
+                                            onClick = { liveController?.play(ch) },
+                                            focusName = "live-ch-$chIdx",
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxSize()
+                                                    .background(if (isActiveCh) Noir.GlassHigh else Noir.Panel)
+                                                    .padding(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                                    Text(
+                                                        (if (isActiveCh) "● LIVE  ·  " else "CH ${chIdx + 1}  ·  ") +
+                                                            (if (isFav) "★ " else "") + ch.country.uppercase(),
+                                                        color = if (isActiveCh) Noir.GoldLight else Noir.Muted,
+                                                        fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                                    )
+                                                    Spacer(Modifier.height(4.dp))
+                                                    Text(
+                                                        ch.name, color = Noir.Ivory, fontSize = 14.sp,
+                                                        fontWeight = FontWeight.SemiBold, maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                ChannelLogo(
+                                                    ch.name, ch.logo,
+                                                    Modifier.size(60.dp),
+                                                    initialSize = 18.sp,
+                                                )
+                                            }
                                         }
                                     }
-                                    .focusProperties {
-                                        up = resolveHeadFocus()
-                                        down = extraFocus
-                                        left = heroReq(Logic.homeButtonNeighbor("home-extra", -1, true, liveMode))
-                                        right = extraFocus
-                                    }) { onFinishSetup() }
-                        } else if (!prefs.placeConfirmed) {
-                            DisposableEffect("confirmPlace") {
-                                extraAttached = true
-                                onDispose { extraAttached = false }
+                                }
                             }
-                            FanousButton("Confirm", compact = true, focusName = "home-extra",
-                                modifier = Modifier
-                                    .focusRequester(extraFocus)
-                                    .onFocusChanged {
-                                        if (it.isFocused) {
-                                            lastHeroFocus = extraFocus
-                                            currentFocus = "home-extra"
+                        }
+                    } else {
+                        Column(Modifier.width(292.dp).fillMaxHeight()) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FanousButton(
+                                    "Headlines",
+                                    selected = rightRailTab == "headlines",
+                                    compact = true,
+                                    focusName = "rail-headlines",
+                                    modifier = Modifier.weight(1f),
+                                ) { rightRailTab = "headlines" }
+                                FanousButton(
+                                    "Up Next (${queue.size})",
+                                    selected = rightRailTab == "upnext",
+                                    compact = true,
+                                    focusName = "rail-upnext",
+                                    modifier = Modifier.weight(1f),
+                                ) { rightRailTab = "upnext" }
+                            }
+                            if (rightRailTab == "upnext") {
+                                LazyColumn(
+                                    Modifier.weight(1f).fillMaxWidth(),
+                                    state = upNextListState,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    itemsIndexed(
+                                        queue,
+                                        key = { idx, c -> "${c.videoId}_$idx" },
+                                    ) { idx, c ->
+                                        val isCurrent = idx == safeIdx
+                                        val isWatched = c.videoId in prefs.watched
+                                        val age = Logic.relativeAge(c.publishedMs, System.currentTimeMillis())
+                                        ArtCard(
+                                            Modifier.fillMaxWidth().height(92.dp)
+                                                .border(
+                                                    if (isCurrent) 2.dp else 1.dp,
+                                                    if (isCurrent) Noir.GoldLight else Noir.Line,
+                                                    RoundedCornerShape(Noir.CardRadius),
+                                                )
+                                                .focusProperties {
+                                                    left = stageFocus
+                                                    if (idx == 0) up = resolveCatFocus()
+                                                },
+                                            onClick = { onHeroIdx(idx) },
+                                            focusName = "upnext-$idx",
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxSize()
+                                                    .background(if (isCurrent) Noir.GlassHigh else Noir.Panel)
+                                                    .padding(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                                                    Text(
+                                                        (if (isCurrent) "▶ PLAYING · " else if (isWatched) "✓ " else "") + c.sourceName,
+                                                        color = if (isCurrent) Noir.GoldLight else Noir.Muted,
+                                                        fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Spacer(Modifier.height(3.dp))
+                                                    Text(
+                                                        c.title, color = Noir.Ivory, fontSize = 13.sp,
+                                                        lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (age.isNotEmpty()) {
+                                                        Spacer(Modifier.height(3.dp))
+                                                        Text(age, color = Noir.Caption, fontSize = 11.sp, maxLines = 1)
+                                                    }
+                                                }
+                                                Box(
+                                                    Modifier.width(78.dp).height(62.dp)
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(Noir.Ink),
+                                                ) {
+                                                    val thumb = c.thumb.ifBlank { "https://i.ytimg.com/vi/${c.videoId}/hqdefault.jpg" }
+                                                    NetImage(thumb, Modifier.fillMaxSize())
+                                                }
+                                            }
                                         }
                                     }
-                                    .focusProperties {
-                                        up = resolveHeadFocus()
-                                        down = extraFocus
-                                        left = heroReq(Logic.homeButtonNeighbor("home-extra", -1, true, liveMode))
-                                        right = extraFocus
-                                    }) { onConfirmPlace() }
+                                }
+                            } else {
+                                LazyColumn(
+                                    Modifier.weight(1f).fillMaxWidth(),
+                                    state = headlineListState,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    itemsIndexed(
+                                        visibleHeadlines,
+                                        key = { idx, h -> "${Logic.headlineKey(h)}_$idx" },
+                                    ) { idx, h ->
+                                        val headReq = headRequesters.getOrPut(idx) { FocusRequester() }
+                                        DisposableEffect(idx) {
+                                            attachedHeads[idx] = true
+                                            onDispose { attachedHeads.remove(idx) }
+                                        }
+                                        val isPlayingHeadline =
+                                            playingHeadlineKey.isNotBlank() &&
+                                            Logic.headlineKey(h) == playingHeadlineKey
+                                        val age = Logic.relativeAge(h.publishedMs, System.currentTimeMillis())
+                                        ArtCard(
+                                            Modifier.fillMaxWidth().height(98.dp)
+                                                .focusRequester(headReq)
+                                                .border(
+                                                    if (isPlayingHeadline) 2.dp else 1.dp,
+                                                    if (isPlayingHeadline) Noir.GoldLight else Noir.Line,
+                                                    RoundedCornerShape(Noir.CardRadius),
+                                                )
+                                                .focusProperties {
+                                                    left = stageFocus
+                                                    if (idx == 0) up = resolveCatFocus()
+                                                },
+                                            onClick = {
+                                                val key = Logic.headlineKey(h)
+                                                val now = System.currentTimeMillis()
+                                                val isDoubleClick = (key == lastHeadlineClickKey && now - lastHeadlineClickMs < 650L)
+                                                lastHeadlineClickKey = key
+                                                lastHeadlineClickMs = now
+                                                if (isDoubleClick && hero != null) {
+                                                    onPlayNewscast(safeIdx)
+                                                } else {
+                                                    onHeadline(h)
+                                                }
+                                            },
+                                            focusName = "headline-$idx",
+                                            onFocus = { f ->
+                                                if (f) {
+                                                    focusedHeadline = h
+                                                    lastFocusedHead = idx
+                                                    currentFocus = "headline-$idx"
+                                                    onHeadlineFocused(h, idx)
+                                                }
+                                            },
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxSize()
+                                                    .background(if (isPlayingHeadline) Noir.GlassHigh else Noir.Panel)
+                                                    .padding(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                                                    Text(
+                                                        (if (isPlayingHeadline) "▶ PLAYING · " else "") + h.source,
+                                                        color = if (isPlayingHeadline) Noir.GoldLight else Noir.Muted,
+                                                        fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Spacer(Modifier.height(3.dp))
+                                                    Text(
+                                                        h.title, color = Noir.Ivory, fontSize = 13.sp,
+                                                        lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (age.isNotEmpty()) {
+                                                        Spacer(Modifier.height(4.dp))
+                                                        Text(age, color = Noir.Caption, fontSize = 11.sp, maxLines = 1)
+                                                    }
+                                                }
+                                                Box(
+                                                    Modifier.width(82.dp).height(66.dp)
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(Noir.Ink),
+                                                ) {
+                                                    if (h.thumb.isNotBlank()) {
+                                                        NetImage(h.thumb, Modifier.fillMaxSize())
+                                                    } else {
+                                                        InitialArt(h.source, Modifier.fillMaxSize())
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (searchMode) {
+            val q = searchQuery.trim()
+            val clipPool = allClips.ifEmpty { queue }
+            val matchedChannels = remember(q, liveChannels) {
+                if (q.isEmpty()) liveChannels.take(10)
+                else liveChannels.filter {
+                    it.name.contains(q, ignoreCase = true) || it.country.contains(q, ignoreCase = true)
+                }.take(20)
+            }
+            val matchedClips = remember(q, clipPool) {
+                if (q.isEmpty()) clipPool.take(12)
+                else clipPool.filter {
+                    it.title.contains(q, ignoreCase = true) || it.sourceName.contains(q, ignoreCase = true)
+                }.take(30)
+            }
+            val matchedHeadlines = remember(q, headlines) {
+                if (q.isEmpty()) headlines.take(12)
+                else headlines.filter {
+                    it.title.contains(q, ignoreCase = true) || it.source.contains(q, ignoreCase = true)
+                }.take(30)
+            }
+            Box(
+                Modifier.fillMaxSize()
+                    .padding(start = 164.dp)
+                    .background(Color(0xF50D1117))
+                    .padding(20.dp),
+            ) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Search clips, headlines, or live channels…", color = Noir.Muted) },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Noir.Ivory,
+                                unfocusedTextColor = Noir.Ivory,
+                                focusedBorderColor = Noir.Gold,
+                                unfocusedBorderColor = Noir.LineLight,
+                                cursorColor = Noir.GoldLight,
+                                focusedContainerColor = Noir.Panel,
+                                unfocusedContainerColor = Noir.Panel,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (searchQuery.isNotEmpty()) {
+                            FanousButton("Clear", compact = true, focusName = "search-clear") {
+                                searchQuery = ""
+                            }
+                        }
+                        FanousButton("✕ Close", compact = true, focusName = "search-close") {
+                            searchMode = false
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    LazyColumn(
+                        Modifier.weight(1f).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (matchedChannels.isNotEmpty()) {
+                            item(key = "hdr-live") {
+                                Text(
+                                    "LIVE CHANNELS (${matchedChannels.size})",
+                                    color = Noir.GoldLight, fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                                )
+                            }
+                            itemsIndexed(matchedChannels, key = { i, ch -> "srch_ch_${ch.name}_$i" }) { _, ch ->
+                                val isFav = Logic.normalizeLiveName(ch.name) in prefs.favLive
+                                ArtCard(
+                                    Modifier.fillMaxWidth().height(64.dp)
+                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius)),
+                                    onClick = {
+                                        searchMode = false
+                                        onToggleLive(true)
+                                        liveController?.play(ch)
+                                    },
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxSize().background(Noir.Panel).padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        ChannelLogo(ch.name, ch.logo, Modifier.size(40.dp), initialSize = 14.sp)
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(ch.name, color = Noir.Ivory, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text((if (isFav) "★ Favorite  ·  " else "") + "LIVE  ·  ${ch.country}", color = Noir.Muted, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (matchedClips.isNotEmpty()) {
+                            item(key = "hdr-clips") {
+                                Text(
+                                    "VIDEO CLIPS (${matchedClips.size})",
+                                    color = Noir.GoldLight, fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
+                                    modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
+                                )
+                            }
+                            itemsIndexed(matchedClips, key = { i, c -> "srch_c_${c.videoId}_$i" }) { _, c ->
+                                ArtCard(
+                                    Modifier.fillMaxWidth().height(68.dp)
+                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius)),
+                                    onClick = {
+                                        searchMode = false
+                                        onPlayClip(c)
+                                    },
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxSize().background(Noir.Panel).padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(Modifier.width(72.dp).height(44.dp).clip(RoundedCornerShape(4.dp)).background(Noir.Ink)) {
+                                            val thumb = c.thumb.ifBlank { "https://i.ytimg.com/vi/${c.videoId}/hqdefault.jpg" }
+                                            NetImage(thumb, Modifier.fillMaxSize())
+                                        }
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(c.title, color = Noir.Ivory, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(c.sourceName + (if (c.videoId in prefs.watched) "  ·  ✓ Watched" else ""), color = Noir.Muted, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (matchedHeadlines.isNotEmpty()) {
+                            item(key = "hdr-heads") {
+                                Text(
+                                    "HEADLINES (${matchedHeadlines.size})",
+                                    color = Noir.GoldLight, fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
+                                    modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
+                                )
+                            }
+                            itemsIndexed(matchedHeadlines, key = { i, h -> "srch_h_${Logic.headlineKey(h)}_$i" }) { _, h ->
+                                ArtCard(
+                                    Modifier.fillMaxWidth().height(68.dp)
+                                        .border(1.dp, Noir.Line, RoundedCornerShape(Noir.CardRadius)),
+                                    onClick = {
+                                        searchMode = false
+                                        onHeadline(h)
+                                    },
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxSize().background(Noir.Panel).padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(Modifier.width(72.dp).height(44.dp).clip(RoundedCornerShape(4.dp)).background(Noir.Ink)) {
+                                            if (h.thumb.isNotBlank()) NetImage(h.thumb, Modifier.fillMaxSize())
+                                            else InitialArt(h.source, Modifier.fillMaxSize())
+                                        }
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(h.title, color = Noir.Ivory, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(h.source, color = Noir.Muted, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (matchedChannels.isEmpty() && matchedClips.isEmpty() && matchedHeadlines.isEmpty()) {
+                            item(key = "empty-srch") {
+                                Text(
+                                    "No matches for \"$q\".",
+                                    color = Noir.Muted, fontSize = 14.sp,
+                                    modifier = Modifier.padding(top = 24.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1649,9 +2008,9 @@ fun HomeScreen(
                 onChannels = { liveController.maximized = false },
                 onToggleFavorite = {
                     val ch = liveController.preview ?: return@LiveFullscreen
-                    val favKey = Logic.normalizeLiveName(ch.name)
-                    if (favKey in prefs.favLive) prefs.favLive.remove(favKey)
-                    else prefs.favLive.add(favKey)
+                    val key = Logic.normalizeLiveName(ch.name)
+                    if (key in prefs.favLive) prefs.favLive.remove(key)
+                    else prefs.favLive.add(key)
                     onSavePrefs()
                 },
             )
@@ -2178,7 +2537,7 @@ fun SettingsScreen(
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.17 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.18 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. No account, nothing leaves this TV.",

@@ -584,6 +584,8 @@ object PrefsStore {
             if (parts.size == 2 && parts[0].isNotBlank())
                 p.headlinePos[parts[0]] = parts[1]
         }
+        p.playbackSpeed = sp.getFloat("playbackSpeed", 1f).takeIf { it > 0f } ?: 1f
+        p.ccEnabled = sp.getBoolean("ccEnabled", false)
         // First v1.1 load over v1.0 data: enable new relevant sources.
         if (!sp.getBoolean("v11", false) && sp.contains("enabledSources"))
             Logic.migrateEnabled(p)
@@ -631,6 +633,8 @@ object PrefsStore {
                     .joinToString("\n") { "${it.key}\t${it.value}" })
             .putString("headlinePos",
                 p.headlinePos.entries.joinToString("\n") { "${it.key}\t${it.value}" })
+            .putFloat("playbackSpeed", p.playbackSpeed)
+            .putBoolean("ccEnabled", p.ccEnabled)
             .apply()
     }
 }
