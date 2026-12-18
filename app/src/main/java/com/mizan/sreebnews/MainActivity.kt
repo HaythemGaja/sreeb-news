@@ -270,27 +270,29 @@ fun SreebApp(appActive: Boolean = true) {
      *  playing, keep it (position continuity) and append new clips. */
     suspend fun applyPool(pool: List<Clip>) {
         if (pool.isEmpty()) return
-        val current = queue
         val cat = category
         val prefsSnap = prefs.snapshot()
-        val merged = withContext(Dispatchers.Default) {
+        val fresh = withContext(Dispatchers.Default) {
             val t0 = System.currentTimeMillis()
-            val fresh = Logic.categoryQueue(pool, prefsSnap, cat,
+            val f = Logic.categoryQueue(pool, prefsSnap, cat,
                 System.currentTimeMillis())
-            val out = if (current.isEmpty()) fresh
-            else {
-                val existingIds = HashSet<String>(current.size * 2)
-                for (c in current) existingIds.add(c.videoId)
-                current + fresh.filter { it.videoId !in existingIds }
-            }
             Perf.log("apply-pool", System.currentTimeMillis() - t0,
-                "pool=${pool.size} queue=${out.size}")
-            out
+                "pool=${pool.size} fresh=${f.size}")
+            f
         }
-        allClips = pool
-        if (category == cat) {
-            queue = merged
-        } else {
+        // B9: merge against the CURRENT queue on Main, not a snapshot
+        // taken before the suspend (refill/advance may have appended).
+        withContext(Dispatchers.Main) {
+            allClips = pool
+            if (category == cat) {
+                val current = queue
+                queue = if (current.isEmpty()) fresh else {
+                    val existingIds = current.mapTo(HashSet()) { it.videoId }
+                    current + fresh.filter { it.videoId !in existingIds }
+                }
+            }
+        }
+        if (category != cat) {
             val activeCat = category
             val activeSnap = prefs.snapshot()
             val rebuilt = withContext(Dispatchers.Default) {
@@ -409,7 +411,7 @@ fun SreebApp(appActive: Boolean = true) {
                 if (!force && queue.isNotEmpty()) delay(1200)
                 // 2) Network stages in parallel; each stage isolated.
                 supervisorScope {
-                    val clipsJob = async(Dispatchers.Default) {
+                    val clipsJob = async { // Main-confined state writes; heavy work suspends to IO/Default inside Repository
                         try {
                             val clips = Repository.loadClips(ctx, prefs, rep, force)
                             val pool = clips.values.flatten()
@@ -422,7 +424,7 @@ fun SreebApp(appActive: Boolean = true) {
                         rep.lastFetchMs = System.currentTimeMillis()
                         report = rep.copy()
                     }
-                    val headlinesJob = async(Dispatchers.Default) {
+                    val headlinesJob = async { // Main-confined state writes; heavy work suspends to IO/Default inside Repository
                         try {
                             val h = Repository.loadHeadlines(ctx, prefs, rep, force)
                             if (h.isNotEmpty()) {
@@ -437,7 +439,7 @@ fun SreebApp(appActive: Boolean = true) {
                         rep.lastFetchMs = System.currentTimeMillis()
                         report = rep.copy()
                     }
-                    val liveJob = async(Dispatchers.Default) {
+                    val liveJob = async { // Main-confined state writes; heavy work suspends to IO/Default inside Repository
                         try {
                             val l = Repository.loadLive(ctx, prefs, rep, force)
                             if (l.isNotEmpty()) {
@@ -450,7 +452,7 @@ fun SreebApp(appActive: Boolean = true) {
                         rep.lastFetchMs = System.currentTimeMillis()
                         report = rep.copy()
                     }
-                    val weatherJob = async(Dispatchers.Default) {
+                    val weatherJob = async { // Main-confined state writes; heavy work suspends to IO/Default inside Repository
                         try {
                             weather = if (prefs.placeConfirmed) Repository.weather(prefs.lat, prefs.lon) else null
                         } catch (_: Exception) { }
@@ -2849,7 +2851,7 @@ fun SettingsScreen(
                 Text(diag, color = Noir.Caption, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.24 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.25 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. Account optional; session stays on this TV.",

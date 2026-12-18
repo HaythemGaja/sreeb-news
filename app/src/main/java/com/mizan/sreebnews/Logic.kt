@@ -13,7 +13,8 @@ object Logic {
     // ~120 keyword Regexes PER CLIP; categoryCounts/categoryQueue
     // over the 694-clip pool on Main = ~83k compilations per
     // recompute -> interaction ANR (Weather select, tab switch).
-    private val numericEntityRegex = Regex("&#(\\d+);")
+    // Decimal (&#8217;) and hex (&#x2019;) character references.
+    private val numericEntityRegex = Regex("&#(?:[xX]([0-9A-Fa-f]+)|([0-9]+));")
     private val tagStripRegex = Regex("<[^>]+>")
     private val whitespaceRegex = Regex("\\s+")
     private val urlRegex = Regex("""https?://\S+""")
@@ -30,8 +31,13 @@ object Logic {
         var r = s.replace("<![CDATA[", "").replace("]]>", "")
         r = r.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
             .replace("&apos;", "'").replace("&#39;", "'").replace("&nbsp;", " ")
+        // Decode to full code points: Int.toChar() truncated anything above
+        // U+FFFF (emoji) and hex references were left undecoded.
         r = numericEntityRegex.replace(r) { m ->
-            m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: ""
+            val cp = m.groups[1]?.value?.toIntOrNull(16)
+                ?: m.groups[2]?.value?.toIntOrNull()
+            if (cp != null && cp in 1..0x10FFFF && cp !in 0xD800..0xDFFF)
+                String(Character.toChars(cp)) else ""
         }
         return r.replace("&amp;", "&").trim()
     }
@@ -317,7 +323,13 @@ object Logic {
     fun isHttpResource(url: String, secureOnly: Boolean = false): Boolean = try {
         val parsed = URI(url)
         val scheme = parsed.scheme?.lowercase(Locale.ROOT)
-        !parsed.host.isNullOrBlank() && parsed.userInfo == null &&
+        // URI.host is null for hosts containing '_' (legal in the wild,
+        // e.g. cdn_edge.example.com); fall back to the raw authority.
+        val host = parsed.host ?: parsed.authority
+            ?.substringAfter('@')?.substringBefore(':')
+            ?.takeIf { it.isNotBlank() && it.all { c ->
+                c.isLetterOrDigit() || c in "._-" } }
+        !host.isNullOrBlank() && parsed.userInfo == null &&
             (scheme == "https" || (!secureOnly && scheme == "http"))
     } catch (_: Exception) { false }
 
@@ -792,6 +804,26 @@ object Logic {
     fun cacheFresh(ageMs: Long, ttlMs: Long): Boolean =
         ageMs in 0..ttlMs
 
+    private val unsafeCacheChars = Regex("[^A-Za-z0-9_.-]")
+
+    /** Cache file name. Already-safe names are returned unchanged (existing
+     *  caches stay valid). Otherwise unsafe characters become '_' and a short
+     *  hash of the ORIGINAL is appended, so distinct inputs never share a file
+     *  (two Arabic city names used to both sanitise to the same underscores)
+     *  and very long names stay under filesystem limits. */
+    fun safeCacheName(name: String): String {
+        val cleaned = name.replace(unsafeCacheChars, "_")
+        if (cleaned == name && name.length <= 120) return name
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(name.toByteArray(Charsets.UTF_8))
+        val tag = digest.take(4).joinToString("") { "%02x".format(it) }
+        val dot = cleaned.lastIndexOf('.')
+        val hasExt = dot > 0 && cleaned.length - dot <= 6
+        val stem = if (hasExt) cleaned.substring(0, dot) else cleaned
+        val ext = if (hasExt) cleaned.substring(dot) else ""
+        return stem.take(100) + "-" + tag + ext
+    }
+
     fun weatherLabel(code: Int): String = when (code) {
         0 -> "Clear"; 1, 2 -> "Partly cloudy"; 3 -> "Overcast"
         45, 48 -> "Fog"; 51, 53, 55 -> "Drizzle"
@@ -945,7 +977,7 @@ object Logic {
             "voter", "campaign", "democrat", "republican", "white house",
             "سياس", "انتخاب", "رئيس", "حكوم", "برلمان", "وزير", "تصويت"),
         "science" to listOf("science", "scienc", "scientif", "scientist", "nasa",
-            "space", "astron", "astrophys", "rocket", "mars", "moon", "lunar",
+            "space", "astron", "astrophys", "rocket", " mars ", "martian", "moon", "lunar",
             "planet", "exoplanet", "climate", "research", "discovery", "eclipse",
             "telescope", "fossil", "dinosaur", "physics", "physicist", "quantum",
             "chemist", "biolog", "genetic", "genome", "dna", "neuroscien",
@@ -970,7 +1002,8 @@ object Logic {
             " ai ", "iphone", "android", "google", "apple", "microsoft",
             "chatgpt", "robot", "software", "app ", "gadget", "chip",
             "تقني", "ذكاء اصطناعي", "هاتف", "روبوت", "تطبيق"),
-        "weather" to listOf("weather", "storm", "snow", "rain", "tornado",
+        "weather" to listOf("weather", "storm", " snow ", "snowfall",
+            "snowstorm", "snowy", " rain ", "rainfall", "rainy", "tornado",
             "hurricane", "flood", "heat wave", "forecast", "winter storm",
             "thunderstorm", "cold snap", "heat wave", "طقس", "عاصف", "ثلج", "مطر", "فيضان", "إعصار"),
         "business" to listOf("business", "market", "stock", "economy",
@@ -982,7 +1015,7 @@ object Logic {
             "coach", "player", "tournament", "medal", "goal", "score", "رياض", "مباراة", "فريق",
             "كرة", "بطولة", "لاعب"),
         "health" to listOf("health", "doctor", "hospital", "vaccine",
-            "disease", "cancer", "virus", "flu", "medical", "patient", "mental health", "covid", "fda", "drug",
+            "disease", "cancer", "virus", " flu ", "influenza", "medical", "patient", "mental health", "covid", "fda", "drug",
             "صحة", "طبيب", "مستشفى", "لقاح", "مرض", "سرطان"),
         "culture" to listOf("culture", "film", "movie", "music", "arts",
             "artist", "artwork", "festival", "museum", "theater", "theatre",
@@ -1003,12 +1036,23 @@ object Logic {
         "tv218" to "culture",
     )
 
-    // Precompiled once: EN word-start stems, AR substrings.
-    private val categoryStems: Map<String, Pair<List<String>, List<String>>> =
+    private class CategoryMatchers(
+        val wordStarts: List<String>,   // EN stems matched at a word start
+        val boundaryPhrases: List<String>, // authored with edge spaces (" ai ", "app "): kept untrimmed
+        val arabic: List<String>,       // AR substrings (prefixes attach)
+    )
+
+    // Precompiled once. Stems the author padded with a space (" ai ",
+    // "app ") are whole-word / word-end markers; trimming them turned
+    // "ai" into a prefix match for airstrike, airport, aid, appeal...
+    private val categoryStems: Map<String, CategoryMatchers> =
         categoryKeywords.mapValues { (_, words) ->
-            words.filter { w -> w.none { it in '\u0600'..'\u06FF' } }
-                .map { it.trim() } to
-            words.filter { w -> w.any { it in '\u0600'..'\u06FF' } }
+            val en = words.filter { w -> w.none { it in '\u0600'..'\u06FF' } }
+            CategoryMatchers(
+                wordStarts = en.filter { it == it.trim() },
+                boundaryPhrases = en.filter { it != it.trim() },
+                arabic = words.filter { w -> w.any { it in '\u0600'..'\u06FF' } },
+            )
         }
 
     private fun containsWordStart(paddedLower: String, stem: String): Boolean {
@@ -1052,11 +1096,19 @@ object Logic {
             }
             sourceCategory[src.id]?.let { out.add(it) }
         }
-        val title = " " + clip.title.lowercase(Locale.US) + " "
-        for ((cat, matchers) in categoryStems) {
-            val (enStems, arSubstrings) = matchers
-            if (arSubstrings.any { it in title } ||
-                enStems.any { containsWordStart(title, it) }) out.add(cat)
+        val lower = clip.title.lowercase(Locale.US)
+        val title = " $lower "
+        // Punctuation becomes a space so "Is AI taking jobs?" still has
+        // " ai " as a standalone word for the boundary phrases.
+        val boundary = buildString(lower.length + 2) {
+            append(' ')
+            for (ch in lower) append(if (ch.isLetterOrDigit()) ch else ' ')
+            append(' ')
+        }
+        for ((cat, m) in categoryStems) {
+            if (m.arabic.any { it in title } ||
+                m.wordStarts.any { containsWordStart(title, it) } ||
+                m.boundaryPhrases.any { it in boundary }) out.add(cat)
         }
         synchronized(classifyCache) { classifyCache[key] = out }
         return out

@@ -6,7 +6,6 @@ import android.graphics.Color as AndroidColor
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -34,8 +33,56 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.doOnLayout
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
+
+
+/** S3: origin-restricted JS bridge. addJavascriptInterface injects
+ *  into every frame, including the YouTube iframe; a WebMessage
+ *  listener is only injected into frames whose origin is in the
+ *  allowlist — here only the app's own generated page. Messages are
+ *  JSON {m: method, a: [args]}. Falls back to the legacy interface
+ *  only on WebViews too old for WEB_MESSAGE_LISTENER. */
+internal fun installEmbedBridge(web: WebView, handler: (String, List<Any?>) -> Unit) {
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        WebViewCompat.addWebMessageListener(
+            web, "Android", setOf(YOUTUBE_APP_ORIGIN),
+        ) { _, message, _, _, _ ->
+            val data = message.data ?: return@addWebMessageListener
+            try {
+                val o = JSONObject(data)
+                val arr = o.optJSONArray("a")
+                val args = if (arr == null) emptyList()
+                    else List(arr.length()) { arr.opt(it) }
+                handler(o.optString("m"), args)
+            } catch (_: Exception) { }
+        }
+    } else {
+        @Suppress("DEPRECATION")
+        web.addJavascriptInterface(object {
+            @android.webkit.JavascriptInterface
+            fun postMessage(data: String) {
+                try {
+                    val o = JSONObject(data)
+                    val arr = o.optJSONArray("a")
+                    val args = if (arr == null) emptyList()
+                        else List(arr.length()) { arr.opt(it) }
+                    handler(o.optString("m"), args)
+                } catch (_: Exception) { }
+            }
+        }, "Android")
+    }
+}
+
+private fun List<Any?>.intAt(i: Int): Int =
+    (getOrNull(i) as? Number)?.toInt() ?: 0
+private fun List<Any?>.doubleAt(i: Int): Double =
+    (getOrNull(i) as? Number)?.toDouble() ?: 0.0
+private fun List<Any?>.stringAt(i: Int): String =
+    getOrNull(i)?.toString() ?: ""
 
 /**
  * My Newscast — official YouTube embed only (locked decision).
@@ -307,33 +354,32 @@ fun NewscastScreen(
                                 request.isForMainFrame
                         }
                         webChromeClient = FullscreenChromeClient(this)
-                        addJavascriptInterface(object {
-                            @JavascriptInterface
-                            fun onEnded(videoId: String) { post {
-                                if (playingInForeground && played && videoId == currentVideoId) {
-                                    Log.i("SreebPlayer", "fullscreen ended index=$index")
-                                    advanceState(true, true)
+                        installEmbedBridge(this) { method, a ->
+                            when (method) {
+                                "onEnded" -> post {
+                                    val videoId = a.stringAt(0)
+                                    if (playingInForeground && played && videoId == currentVideoId) {
+                                        Log.i("SreebPlayer", "fullscreen ended index=$index")
+                                        advanceState(true, true)
+                                    }
                                 }
-                            } }
-                            @JavascriptInterface
-                            fun onError(code: Int) { post { errorState(code) } }
-                            @JavascriptInterface
-                            fun onState(state: Int) {
-                                Log.i("SreebPlayer", "state=$state " +
-                                    "variant=$variant index=$index")
-                                post {
-                                    guard.onState(state)
-                                    if (state == 1) played = true
-                                    diagTick++
+                                "onError" -> post { errorState(a.intAt(0)) }
+                                "onState" -> {
+                                    val state = a.intAt(0)
+                                    Log.i("SreebPlayer", "state=$state " +
+                                        "variant=$variant index=$index")
+                                    post {
+                                        guard.onState(state)
+                                        if (state == 1) played = true
+                                        diagTick++
+                                    }
                                 }
-                            }
-                            @JavascriptInterface
-                            fun onDuration(d: Double) {
-                                post { if (d > 0) durationSec = d }
-                            }
-                            @JavascriptInterface
-                            fun onPosition(pos: Double, dur: Double) {
-                                post {
+                                "onDuration" -> post {
+                                    val d = a.doubleAt(0)
+                                    if (d > 0) durationSec = d
+                                }
+                                "onPosition" -> post {
+                                    val pos = a.doubleAt(0); val dur = a.doubleAt(1)
                                     if (pos.isFinite() && pos >= 0) {
                                         val elapsed = pos - positionSec
                                         if (playingInForeground && played && elapsed in 0.01..3.0)
@@ -343,7 +389,7 @@ fun NewscastScreen(
                                     if (dur.isFinite() && dur > 0) durationSec = dur
                                 }
                             }
-                        }, "Android")
+                        }
                         val host = if (variant == 0)
                             "https://www.youtube.com"
                         else "https://www.youtube-nocookie.com"
@@ -366,9 +412,12 @@ fun NewscastScreen(
                     container
                 },
                 onRelease = { container ->
-                    webRef.value?.evaluateJavascript("if(window.player&&player.stopVideo)player.stopVideo();", null)
-                    webRef.value?.stopLoading(); webRef.value?.loadUrl("about:blank")
-                    webRef.value?.destroy()
+                    webRef.value?.let { w ->
+                        w.evaluateJavascript("if(window.player&&player.stopVideo)player.stopVideo();", null)
+                        w.stopLoading(); w.loadUrl("about:blank")
+                        (w.parent as? ViewGroup)?.removeView(w) // B6: detach first
+                        w.destroy()
+                    }
                     webRef.value = null
                 },
             )
@@ -603,12 +652,14 @@ fun HomePlayer(
                         request.isForMainFrame
                 }
                 webChromeClient = FullscreenChromeClient(this).also { it.container = container }
-                addJavascriptInterface(object {
-                    @JavascriptInterface
-                    fun onMiniEvent(token: Int, event: String, value: Int) { post { eventHandler(token, event, value) } }
-                    @JavascriptInterface
-                    fun onMiniPosition(token: Int, pos: Double, dur: Double) { post { progressHandler(token, pos, dur) } }
-                }, "Android")
+                installEmbedBridge(this) { method, a ->
+                    when (method) {
+                        "onMiniEvent" -> post {
+                            eventHandler(a.intAt(0), a.stringAt(1), a.intAt(2)) }
+                        "onMiniPosition" -> post {
+                            progressHandler(a.intAt(0), a.doubleAt(1), a.doubleAt(2)) }
+                    }
+                }
             }
             container.addView(view, FrameLayout.LayoutParams(-1, -1))
             web = view

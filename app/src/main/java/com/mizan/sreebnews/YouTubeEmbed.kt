@@ -58,7 +58,8 @@ function setPlayerOptions(expectedToken, rate, cc){
   if(!mini || expectedToken !== token) return;
   desiredRate = rate; wantCc = cc; applyOptions();
 }
-function report(event, value){ if(mini) Android.onMiniEvent(token, event, value || 0); }
+function bridge(m, a){ try{ Android.postMessage(JSON.stringify({m:m, a:a || []})); }catch(x){} }
+function report(event, value){ if(mini) bridge('onMiniEvent', [token, event, value || 0]); }
 function updatePlayback(){
   if(!ready) return;
   if(!wantsPlayback || document.hidden){ player.pauseVideo(); return; }
@@ -104,8 +105,8 @@ function onYouTubeIframeAPIReady(){
       setInterval(function(){
         try{
           var pos = player.getCurrentTime() || 0, dur = player.getDuration() || 0;
-          if(mini) Android.onMiniPosition(token, pos, dur);
-          else { Android.onDuration(dur); Android.onPosition(pos,dur); }
+          if(mini) bridge('onMiniPosition', [token, pos, dur]);
+          else { bridge('onDuration', [dur]); bridge('onPosition', [pos, dur]); }
         }catch(x){}
       },1000);
     },
@@ -115,10 +116,10 @@ function onYouTubeIframeAPIReady(){
       }
       if(e.data === 1){ if(wantSound) player.unMute(); applyOptions(); }
       if(mini) report('state',e.data);
-      else { Android.onState(e.data); if(e.data === 0) Android.onEnded((player.getVideoData() || {}).video_id || ''); }
+      else { bridge('onState', [e.data]); if(e.data === 0) bridge('onEnded', [(player.getVideoData() || {}).video_id || '']); }
     },
     onAutoplayBlocked:function(){ if(wantsPlayback && !document.hidden) report('blocked', 0); },
-    onError:function(e){ if(mini) report('error',e.data); else Android.onError(e.data); }
+    onError:function(e){ if(mini) report('error',e.data); else bridge('onError', [e.data]); }
   }});
 }
 // Install the callback before requesting the player API (including warm-cache loads).

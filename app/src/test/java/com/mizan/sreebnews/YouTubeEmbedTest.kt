@@ -23,7 +23,7 @@ class YouTubeEmbedTest {
         assertTrue(html.contains("autoplay=0"))
         assertTrue(html.contains("'&start=18'"))
         assertTrue(html.contains("window.innerHeight < 200"))
-        assertTrue(html.contains("Android.onMiniPosition(token, pos, dur)"))
+        assertTrue(html.contains("bridge('onMiniPosition', [token, pos, dur])"))
     }
 
     @Test fun serviceFailuresDoNotSkipTheQueue() {

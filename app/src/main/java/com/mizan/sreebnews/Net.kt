@@ -87,7 +87,6 @@ internal fun openHttpsResponse(url: String, timeout: Int, userAgent: String): Ht
 }
 
 object Net {
-    private val cacheNameRegex = Regex("[^A-Za-z0-9_.-]")
     private const val TEXT_LIMIT = 2 * 1024 * 1024
     private const val DIRECTORY_LIMIT = 12 * 1024 * 1024
     private val cacheWriteLock = Any()
@@ -95,7 +94,7 @@ object Net {
         withContext(Dispatchers.IO) {
             var c: HttpURLConnection? = null
             try {
-                c = openHttpsResponse(url, timeoutMs, "SreebNews/1.23 (Android TV)") ?: return@withContext null
+                c = openHttpsResponse(url, timeoutMs, "SreebNews/1.25 (Android TV)") ?: return@withContext null
                 c.inputStream.bufferedReader(Charsets.UTF_8).use { NetLimits.text(it, maxChars) }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { null }
@@ -103,7 +102,7 @@ object Net {
         }
 
     private fun cacheFile(ctx: Context, name: String) =
-        File(ctx.cacheDir, name.replace(cacheNameRegex, "_"))
+        File(ctx.cacheDir, Logic.safeCacheName(name))
 
     fun readCache(ctx: Context, name: String): String? = synchronized(cacheWriteLock) {
         try {
@@ -459,8 +458,10 @@ object Repository {
             city,
             m["region"] as? String ?: "",
             m["country_code"] as? String ?: "US",
-            (m["latitude"] as? Double) ?: 39.1653,
-            (m["longitude"] as? Double) ?: -86.5264,
+            // No coordinates = no weather; never substitute another
+            // city's coordinates (validCoordinates rejects NaN).
+            (m["latitude"] as? Double) ?: Double.NaN,
+            (m["longitude"] as? Double) ?: Double.NaN,
         )
     }
 
@@ -556,31 +557,46 @@ object SnapshotStore {
             out
         }
 
+    // B7: atomic snapshot writes (TVs get unplugged mid-write) and
+    // one lock so concurrent saves of a file cannot interleave.
+    private val snapshotLock = Any()
+    private fun writeAtomic(ctx: Context, name: String, text: String) {
+        synchronized(snapshotLock) {
+            val af = AtomicFile(file(ctx, name))
+            val out = af.startWrite()
+            try {
+                out.write(text.toByteArray(Charsets.UTF_8))
+                af.finishWrite(out)
+            } catch (e: Exception) {
+                af.failWrite(out); throw e
+            }
+        }
+    }
+
     // v1.5: saves are suspend+IO. v1.4 wrote them synchronously on
     // Main (small TSVs, but part of the startup block audit).
     suspend fun savePool(ctx: Context, pool: List<Clip>) =
         withContext(Dispatchers.IO) {
-            try { file(ctx, "snap_pool.tsv").writeText(Logic.encodeClips(pool)) }
+            try { writeAtomic(ctx, "snap_pool.tsv", Logic.encodeClips(pool)) }
             catch (_: Exception) { }
         }
 
     suspend fun saveQueue(ctx: Context, queue: List<Clip>) =
         withContext(Dispatchers.IO) {
-            try { file(ctx, "snap_queue.tsv").writeText(Logic.encodeClips(queue)) }
+            try { writeAtomic(ctx, "snap_queue.tsv", Logic.encodeClips(queue)) }
             catch (_: Exception) { }
         }
 
     suspend fun saveHeadlines(ctx: Context, items: List<Headline>) =
         withContext(Dispatchers.IO) {
             try {
-                file(ctx, "snap_headlines.tsv")
-                    .writeText(Logic.encodeHeadlines(items))
+writeAtomic(ctx, "snap_headlines.tsv", Logic.encodeHeadlines(items))
             } catch (_: Exception) { }
         }
 
     suspend fun saveLive(ctx: Context, items: List<LiveChannel>) =
         withContext(Dispatchers.IO) {
-            try { file(ctx, "snap_live.tsv").writeText(Logic.encodeLive(items)) }
+            try { writeAtomic(ctx, "snap_live.tsv", Logic.encodeLive(items)) }
             catch (_: Exception) { }
         }
 
@@ -593,7 +609,7 @@ object SnapshotStore {
                             "snap_headlines.tsv", "snap_live.tsv")) {
             try {
                 val f = file(ctx, name)
-                if (!f.exists()) f.writeText("")
+                if (!f.exists()) writeAtomic(ctx, name, "")
             } catch (_: Exception) { }
         }
         Perf.log("snapshot-ensure", 0)
