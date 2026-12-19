@@ -32,8 +32,8 @@ android {
         applicationId = "com.mizan.sreebnews"
         minSdk = 26
         targetSdk = 34
-        versionCode = 30
-        versionName = "1.29"
+        versionCode = 31
+        versionName = "1.30"
         ndk {
             abiFilters += targetAbis.get().split(',').map(String::trim)
         }

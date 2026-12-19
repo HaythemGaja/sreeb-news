@@ -921,6 +921,14 @@ class HomeState(prefs: UserPrefs) {
     var preIdleFocus: FocusRequester? = null
     var searchMode by mutableStateOf(false)
     var searchQuery by mutableStateOf("")
+    // v1.30 mic-first search: no search box by default; keyboard is
+    // the fallback (voice fail/unavailable/no result) or manual pick.
+    var searchKeyboard by mutableStateOf(false)
+    var voiceListening by mutableStateOf(false)
+    var voiceNote by mutableStateOf("")
+    var voiceOrigin by mutableStateOf(false)
+    val searchMicFocus = FocusRequester()
+    val searchKeyboardFocus = FocusRequester()
     var liveFavOnly by mutableStateOf(false)
     var favoriteVersion by mutableIntStateOf(0)
     var rightRailTab by mutableStateOf("headlines")
@@ -1044,6 +1052,19 @@ fun HomeScreen(
     HomeRemote(s, a)
     LaunchedEffect(s.searchMode) {
         if (s.searchMode) {
+            s.searchKeyboard = false
+            s.voiceListening = false
+            s.voiceNote = ""
+            s.voiceOrigin = false
+            repeat(4) {
+                delay(80)
+                try { s.searchMicFocus.requestFocus(); return@LaunchedEffect } catch (_: Exception) { }
+            }
+        }
+    }
+    // Keyboard fallback/manual: land focus in the text field.
+    LaunchedEffect(s.searchKeyboard, s.searchMode) {
+        if (s.searchMode && s.searchKeyboard) {
             repeat(4) {
                 delay(80)
                 try { s.searchFieldFocus.requestFocus(); return@LaunchedEffect } catch (_: Exception) { }
@@ -1463,42 +1484,181 @@ private fun HomeSearch(s: HomeState, a: HomeArgs) {
             }
             val (matchedChannels, matchedClips, matchedHeadlines) =
                 matches.takeIf { it.query == q } ?: HomeSearchResults()
+            // v1.30 voice search (system recognizer, AR+EN, no
+            // RECORD_AUDIO). Fail/unavailable/no result -> keyboard.
+            val searchContext = LocalContext.current
+            fun keyboardFallback(reason: String) {
+                s.voiceListening = false
+                s.voiceOrigin = false
+                s.voiceNote = reason
+                s.searchKeyboard = true
+            }
+            val voiceLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { result ->
+                s.voiceListening = false
+                s.wake()
+                when (val outcome = V130.voiceOutcome(
+                    result.resultCode == android.app.Activity.RESULT_OK,
+                    result.data?.getStringArrayListExtra(
+                        android.speech.RecognizerIntent.EXTRA_RESULTS))) {
+                    is V130.VoiceOutcome.Query -> {
+                        s.searchQuery = outcome.text
+                        s.voiceOrigin = true
+                        s.voiceNote = ""
+                        s.searchKeyboard = false
+                    }
+                    is V130.VoiceOutcome.Fallback -> keyboardFallback(outcome.reason)
+                }
+            }
+            fun startVoice() {
+                try {
+                    val imm = searchContext.getSystemService(
+                        android.view.inputmethod.InputMethodManager::class.java)
+                    val kbTag = imm?.currentInputMethodSubtype?.languageTag ?: ""
+                    val (primary, other) = V130.voiceLangs(
+                        kbTag, Locale.getDefault().toLanguageTag())
+                    val intent = android.content.Intent(
+                        android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                            android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, primary)
+                        putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, other)
+                        putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT,
+                            "Say what to search  •  قل ما تريد البحث عنه")
+                        putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                    }
+                    if (intent.resolveActivity(searchContext.packageManager) == null)
+                        keyboardFallback(V130.UNAVAILABLE)
+                    else {
+                        s.voiceListening = true
+                        s.voiceNote = "Listening…  •  أستمع…"
+                        voiceLauncher.launch(intent)
+                    }
+                } catch (_: Exception) { keyboardFallback(V130.UNAVAILABLE) }
+            }
+            // Spoken query with zero matches -> keyboard to edit it.
+            LaunchedEffect(matches.query, q, s.voiceOrigin) {
+                if (s.voiceOrigin && q.isNotEmpty() && matches.query == q &&
+                    matchedChannels.isEmpty() && matchedClips.isEmpty() &&
+                    matchedHeadlines.isEmpty()) {
+                    keyboardFallback(V130.noMatchesReason(q))
+                }
+            }
             Box(
                 Modifier.fillMaxSize()
                     .background(Color(0xF50C1016))
                     .padding(22.dp),
             ) {
                 Column(Modifier.fillMaxSize()) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = s.searchQuery,
-                            onValueChange = { s.searchQuery = it },
-                            placeholder = { Text("Search clips, headlines, or live channels…", color = C01.TextSecondary) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(50),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = C01.TextPrimary,
-                                unfocusedTextColor = C01.TextPrimary,
-                                focusedBorderColor = C01.FocusRing,
-                                unfocusedBorderColor = C01.PillBorder,
-                                cursorColor = Color.White,
-                                focusedContainerColor = C01.Card,
-                                unfocusedContainerColor = C01.Card,
-                            ),
-                            modifier = Modifier.weight(1f).focusRequester(s.searchFieldFocus),
-                        )
-                        if (s.searchQuery.isNotEmpty()) {
-                            CategoryPill("Clear", selected = false, focusName = "search-clear") {
-                                s.searchQuery = ""
+                    if (!s.searchKeyboard) {
+                        // Mic-first: big mic, no search box. Keyboard is
+                        // one Right away; voice fail lands there itself.
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            var micFocused by remember { mutableStateOf(false) }
+                            Box(
+                                Modifier.width(300.dp).height(96.dp)
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .background(if (micFocused) C01.CardActive else C01.Card)
+                                    .border(if (micFocused) 3.dp else 1.dp,
+                                        if (micFocused) C01.FocusRing else C01.CardBorder,
+                                        RoundedCornerShape(24.dp))
+                                    .focusRequester(s.searchMicFocus)
+                                    .onFocusChanged {
+                                        micFocused = it.isFocused
+                                        if (it.isFocused) Log.i("SreebNav", "focus=search-mic")
+                                    }
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null) { startVoice() },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(if (s.voiceListening) "🎙 Listening…" else "🎙",
+                                        fontSize = if (s.voiceListening) 22.sp else 40.sp,
+                                        color = C01.TextPrimary)
+                                    Text(
+                                        if (s.voiceListening) "أستمع… speak now"
+                                        else "Voice search  •  بحث صوتي",
+                                        color = C01.TextPrimary, fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold)
+                                    Text("Press OK and speak — Arabic or English",
+                                        color = C01.TextSecondary, fontSize = 12.sp)
+                                }
+                            }
+                            Column(Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (s.searchQuery.isNotBlank())
+                                    Text("\u201C${s.searchQuery}\u201D",
+                                        color = C01.TextPrimary, fontSize = 20.sp,
+                                        fontWeight = FontWeight.SemiBold, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis)
+                                if (s.voiceNote.isNotBlank())
+                                    Text(s.voiceNote, color = C01.TextSecondary,
+                                        fontSize = 14.sp, maxLines = 2)
+                            }
+                            CategoryPill("⌨ Keyboard", selected = false,
+                                focusName = "search-keyboard",
+                                modifier = Modifier.focusRequester(s.searchKeyboardFocus)) {
+                                s.voiceNote = ""
+                                s.searchKeyboard = true
+                            }
+                            if (s.searchQuery.isNotEmpty()) {
+                                CategoryPill("Clear", selected = false, focusName = "search-clear") {
+                                    s.searchQuery = ""
+                                    s.voiceOrigin = false
+                                }
+                            }
+                            CategoryPill("✕ Close", selected = false, focusName = "search-close") {
+                                s.searchMode = false
+                                s.pendingFocus = s.searchNavFocus
                             }
                         }
-                        CategoryPill("✕ Close", selected = false, focusName = "search-close") {
-                            s.searchMode = false
-                            s.pendingFocus = s.searchNavFocus
+                    } else {
+                        // Keyboard fallback / manual keyboard search.
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CategoryPill("🎙 Voice", selected = false, focusName = "search-mic") {
+                                s.searchKeyboard = false
+                                s.pendingFocus = s.searchMicFocus
+                                startVoice()
+                            }
+                            OutlinedTextField(
+                                value = s.searchQuery,
+                                onValueChange = { s.searchQuery = it; s.voiceOrigin = false },
+                                placeholder = { Text("Type to search clips, headlines, or live channels…", color = C01.TextSecondary) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(50),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = C01.TextPrimary,
+                                    unfocusedTextColor = C01.TextPrimary,
+                                    focusedBorderColor = C01.FocusRing,
+                                    unfocusedBorderColor = C01.PillBorder,
+                                    cursorColor = Color.White,
+                                    focusedContainerColor = C01.Card,
+                                    unfocusedContainerColor = C01.Card,
+                                ),
+                                modifier = Modifier.weight(1f).focusRequester(s.searchFieldFocus),
+                            )
+                            if (s.searchQuery.isNotEmpty()) {
+                                CategoryPill("Clear", selected = false, focusName = "search-clear") {
+                                    s.searchQuery = ""
+                                }
+                            }
+                            CategoryPill("✕ Close", selected = false, focusName = "search-close") {
+                                s.searchMode = false
+                                s.pendingFocus = s.searchNavFocus
+                            }
+                        }
+                        if (s.voiceNote.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(s.voiceNote, color = C01.TextSecondary, fontSize = 14.sp)
                         }
                     }
                     Spacer(Modifier.height(16.dp))
@@ -2203,7 +2363,7 @@ fun SettingsScreen(
                 Text(diag, color = C01.TextDim, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.29 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.30 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. Account optional; session stays on this TV.",

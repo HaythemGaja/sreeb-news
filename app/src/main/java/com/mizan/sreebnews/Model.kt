@@ -105,6 +105,27 @@ object Catalog {
         Source("msnbc", "MS NOW (MSNBC)", "UCaXkIU1QidjPwiAYu6GcHjg", "en", "US", Level.NATIONAL, "", listOf("national")),
         Source("cnn", "CNN", "UCupvZG-5ko_eiXAupbDfxWw", "en", "US", Level.NATIONAL, "", listOf("national")),
         Source("libya24", "ليبيا 24", "UCStaAwagl_niLP3W7MMta8A", "ar", "LY", Level.NATIONAL, "", listOf("national")),
+        // v1.30 Libya additions (Haythem's list 2026-12-19; every @handle
+        // resolved to channelId + public feed checked, no API key).
+        // Skipped: @218tvNet (already tv218), @LibyaAlAhrartv (resolves to
+        // a stale 2-video "Shoof" channel, not the active ليبيا الأحرار
+        // already in catalog as ahrar), @tanasuhtvlive2457 + @LibyaTVchannel
+        // (feed has 0 entries, UULF 404 — dead).
+        Source("almasar", "تلفزيون المسار Al-Masar TV", "UCYUd-dJzFiS3-QR7VRphagQ", "ar", "LY", Level.NATIONAL, "", listOf("national", "world")),
+        Source("salamly", "Salam Network سلام", "UCpAMBOuGfAbQpX2zzbi2f4Q", "ar", "LY", Level.NATIONAL, "", listOf("national", "world")),
+        Source("wasat", "Wasat TV قناة الوسط", "UCTjGk6smzE1z4P_nI8dUqJw", "ar", "LY", Level.NATIONAL, "", listOf("national", "world")),
+        Source("alhadath", "قناة ليبيا الحدث Libya Alhadath", "UCm0dWiQIYWpWu13Q2qrQQzw", "ar", "LY", Level.NATIONAL, "", listOf("national", "world")),
+        Source("mostakbal", "ليبيا المستقبل Libya Al-Mustaqbal", "UCb1PxrraQSKx78fjZ6JdTAQ", "ar", "LY", Level.NATIONAL, "", listOf("national")),
+        Source("tanasuh", "مؤسسة التناصح Tanasuh", "UCiMemo8nv212HYqeLt0VHZg", "ar", "LY", Level.NATIONAL, "", listOf("national", "culture")),
+        Source("libyachannel", "قناة ليبيا الفضائية Libya Channel", "UC6eYeL7ZydL5vhHnSndKCwA", "ar", "LY", Level.NATIONAL, "", listOf("national")),
+        Source("kinggta", "King GTA بلعيد سليطاني", "UCntBmqs6JrRFn9lFWhKA5jg", "ar", "LY", Level.NATIONAL, "", listOf("culture")),
+        Source("omarattar", "OMAR ATTAR 55", "UCLn-kfZDRKYGvMGDfNqICbQ", "ar", "LY", Level.NATIONAL, "", listOf("culture")),
+        Source("rahalista", "رحاليستا Rahalista", "UC44hIHGE2aJmlnBj8WdtTww", "ar", "LY", Level.NATIONAL, "", listOf("culture")),
+        Source("waseem", "وسيم النقريش", "UCFTyfAdGZ1OgtHKoBp9vLDQ", "ar", "LY", Level.NATIONAL, "", listOf("culture")),
+        Source("nourmath", "أستاذ الرياضيات نور الوداوي", "UCWweU6L3CkX7u38wa5tZCSg", "ar", "LY", Level.NATIONAL, "", listOf("science")),
+        Source("elsenussi", "Ahmed Elsenussi", "UCct_c4OcFIOKZgPw6BVppbA", "ar", "LY", Level.NATIONAL, "", listOf("tech", "science")),
+        Source("gaddtech", "Gaddafi Tech", "UCL0ZR-5_I0hDObsZ22_5bEg", "ar", "LY", Level.NATIONAL, "", listOf("tech")),
+        Source("zaink", "قناة زين خير الله الرسمية", "UCQKqsmz6fY_4l5ilNpJ5iSw", "ar", "LY", Level.NATIONAL, "", listOf("culture")),
         Source("extraeg", "Extra News", "UCGyS7uRX_tmdfAgf-4tsUlg", "ar", "EG", Level.NATIONAL, "", listOf("national")),
         Source("cbceg", "CBC Egypt", "UCB6sc84dcg6VQGB_d89sx2g", "ar", "EG", Level.NATIONAL, "", listOf("national")),
         Source("sada", "صدى البلد", "UCJWuV-EkLmRrGZ4afwUBenw", "ar", "EG", Level.NATIONAL, "", listOf("national")),
@@ -148,6 +169,14 @@ object Catalog {
     )
     private val byIdMap = sources.associateBy { it.id }
     fun byId(id: String) = byIdMap[id]
+
+    /** v1.30 Libya source ids (upgrade migration enables them for
+     *  users whose country/followed places include Libya). */
+    val v130Ids = setOf(
+        "almasar", "salamly", "wasat", "alhadath", "mostakbal", "tanasuh",
+        "libyachannel", "kinggta", "omarattar", "rahalista", "waseem",
+        "nourmath", "elsenussi", "gaddtech", "zaink",
+    )
 
     /** Source ids that existed in v1.0 (for upgrade migration). */
     val v10Ids = setOf(

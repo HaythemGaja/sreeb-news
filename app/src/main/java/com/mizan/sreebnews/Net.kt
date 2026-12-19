@@ -742,6 +742,9 @@ object PrefsStore {
         // First v1.1 load over v1.0 data: enable new relevant sources.
         if (!sp.getBoolean("v11", false) && sp.contains("enabledSources"))
             Logic.migrateEnabled(p)
+        // First v1.30 load: enable new Libya sources for Libya users.
+        if (!sp.getBoolean("v130", false) && sp.contains("enabledSources"))
+            Logic.migrateV130(p)
         return p
     }
 
@@ -759,6 +762,7 @@ object PrefsStore {
             .putString("lat", p.lat.toString()).putString("lon", p.lon.toString())
             .putStringSet("followCountries", HashSet(p.followCountries))
             .putBoolean("v11", true)
+            .putBoolean("v130", true)
             .putStringSet("languages", HashSet(p.languages))
             .putStringSet("topics", HashSet(p.topics))
             .putStringSet("enabledSources", HashSet(p.enabledSources))

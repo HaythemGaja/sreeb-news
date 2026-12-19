@@ -517,6 +517,16 @@ object Logic {
         }
     }
 
+    /** v1.29 -> v1.30 upgrade: enable the new Libya sources for users
+     *  in/following Libya, without resurrecting hidden sources. Users
+     *  not following Libya get them enabled later by applyFollow. */
+    fun migrateV130(prefs: UserPrefs) {
+        for (src in Catalog.sources) {
+            if (src.id in Catalog.v130Ids && isRelevant(src, prefs) &&
+                src.id !in prefs.hiddenSources) prefs.enabledSources.add(src.id)
+        }
+    }
+
     fun buildQueue(
         clipsBySource: Map<String, List<Clip>>,
         prefs: UserPrefs,
@@ -772,7 +782,8 @@ object Logic {
             "sky news" in p -> listOf("sky", "skyar")
             "euronews" in p -> listOf("euronews")
             "bloomberg" in p -> listOf("bloomberg")
-            "libya" in p || "ليبيا" in p -> listOf("ahrar", "alwasat", "tv218", "libya24")
+            "libya" in p || "ليبيا" in p -> listOf("ahrar", "alwasat", "tv218", "libya24",
+                "almasar", "salamly", "wasat", "alhadath", "mostakbal", "tanasuh", "libyachannel")
             else -> Catalog.sources.filter {
                 it.name.lowercase(Locale.US) in p || p in it.name.lowercase(Locale.US)
             }.map { it.id }
@@ -1036,6 +1047,13 @@ object Logic {
     private val sourceCategory = mapOf(
         "bloomberg" to "business", "bein" to "sports",
         "tv218" to "culture",
+        // v1.30 Libya non-news channels classify by their topic even
+        // when the title carries no keyword.
+        "kinggta" to "culture", "omarattar" to "culture",
+        "rahalista" to "culture", "waseem" to "culture",
+        "tanasuh" to "culture", "zaink" to "culture",
+        "nourmath" to "science",
+        "elsenussi" to "tech", "gaddtech" to "tech",
     )
 
     private class CategoryMatchers(
