@@ -183,7 +183,9 @@ data class LiveChannel(
     val country: String,
     val languages: List<String>,
     val subdivision: String = "",
-)
+) {
+    val normalizedName = Logic.normalizeLiveName(name)
+}
 
 data class UserPrefs(
     var setupDone: Boolean = false,
@@ -215,6 +217,7 @@ data class UserPrefs(
     // v1.7: continuous newscast category, persisted across launches.
     var category: String = "all",
     // v1.7: watched in watch order (oldest first) for history sorting.
+    var watchedClips: MutableMap<String, Clip> = mutableMapOf(),
     var watchedOrder: MutableList<String> = mutableListOf(),
     // Fanous parity: live last category/channel + remembered working stream URL per channel.
     var liveGroup: String = "",
@@ -238,6 +241,7 @@ data class UserPrefs(
         scores = scores.toMutableMap(),
         watched = watched.toMutableSet(),
         favLive = favLive.toMutableSet(),
+        watchedClips = watchedClips.toMutableMap(),
         watchedOrder = watchedOrder.toMutableList(),
         liveUrlMemory = liveUrlMemory.toMutableMap(),
         headlinePos = headlinePos.toMutableMap(),

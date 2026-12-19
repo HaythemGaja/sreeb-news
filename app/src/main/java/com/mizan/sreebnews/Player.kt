@@ -104,6 +104,7 @@ fun HomePlayer(
     seekRequest: Pair<Int, Double>? = null,
     retry: Int = 0,
     onPosition: (Double, Double) -> Unit = { _, _ -> },
+    onStarted: (Clip) -> Unit = {},
     onWatched: (Clip) -> Unit = {},
     onStatus: (String, Boolean) -> Unit,
     onAdvance: (Boolean) -> Boolean,
@@ -129,6 +130,7 @@ fun HomePlayer(
     val captions by rememberUpdatedState(ccEnabled)
     val reportStatus by rememberUpdatedState(onStatus)
     val advance by rememberUpdatedState(onAdvance)
+    val started by rememberUpdatedState(onStarted)
     val watched by rememberUpdatedState(onWatched)
     val progress by rememberUpdatedState(onPosition)
 
@@ -155,7 +157,11 @@ fun HomePlayer(
                 "blocked" -> if (foreground) fail(MiniFailure.AUTOPLAY)
                 "error" -> fail(MiniFailure.fromYouTubeCode(value), value)
                 "state" -> when (value) {
-                    1 -> { played = true; reportStatus("", false) }
+                    1 -> {
+                        if (!played) started(clip)
+                        played = true
+                        reportStatus("", false)
+                    }
                     3 -> if (!played) reportStatus("Buffering…", false)
                     0 -> if (played && foreground) {
                         watched(clip)

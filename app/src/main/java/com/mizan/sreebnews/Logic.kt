@@ -1128,8 +1128,9 @@ object Logic {
                 counts[cat] = (counts[cat] ?: 0) + 1
         }
         counts["recent"] = counts["all"] ?: 0
-        counts["watched"] = pool.distinctBy { it.videoId }
-            .count { it.videoId in prefs.watched && isEligibleSource(it.sourceId, prefs) }
+        // v1.27: watched history persists clip metadata, so count it
+        // from prefs — the pool no longer contains watched clips.
+        counts["watched"] = prefs.watched.size
         return counts
     }
 
@@ -1142,20 +1143,18 @@ object Logic {
         excludeIds: Set<String> = emptySet(),
     ): List<Clip> {
         if (category == "recent") {
-            return pool.distinctBy { it.videoId }
-                .filter { it.videoId !in excludeIds && it.videoId !in prefs.watched && isEligibleSource(it.sourceId, prefs) }
-                .sortedByDescending { it.publishedMs }
+            return newsWindow(pool.distinctBy { it.videoId }
+                .filter { it.videoId !in prefs.watched && isEligibleSource(it.sourceId, prefs) }, nowMs)
+                .filterNot { it.videoId in excludeIds }
                 .take(limit)
         }
         if (category == "watched") {
             val recentOrder = prefs.watchedOrder.asReversed().withIndex()
                 .associate { it.value to it.index }
-            return pool.distinctBy { it.videoId }
-                .filter {
-                    it.videoId !in excludeIds &&
-                        it.videoId in prefs.watched &&
-                        isEligibleSource(it.sourceId, prefs)
-                }
+            val known = pool.associateBy { it.videoId } + prefs.watchedClips
+            return prefs.watched.filterNot { it in excludeIds }.map { id ->
+                known[id] ?: Clip(id, "YouTube video · $id", "", "YouTube", 0L, "")
+            }
                 .sortedWith(
                     compareBy<Clip> { recentOrder[it.videoId] ?: Int.MAX_VALUE }
                         .thenByDescending { it.publishedMs }
@@ -1163,15 +1162,14 @@ object Logic {
                 .take(limit)
         }
         val eligible = pool.distinctBy { it.videoId }.filter { clip ->
-            clip.videoId !in excludeIds &&
-                isEligibleSource(clip.sourceId, prefs) &&
+            isEligibleSource(clip.sourceId, prefs) &&
                 inCategory(clip, prefs, category)
         }
         // v1.23: watched videos never load again outside Watched
         // History. No recycle: an exhausted category queue stays
         // empty until fresh clips arrive (stage says all caught up).
         val unwatched = eligible.filter { it.videoId !in prefs.watched }
-        return buildQueue(unwatched.groupBy { it.sourceId }, prefs, nowMs, limit)
+        return buildQueue(newsWindow(unwatched, nowMs).filterNot { it.videoId in excludeIds }.groupBy { it.sourceId }, prefs, nowMs, limit)
     }
 
     // ---------- v1.6: Fanous highlight hero turn ----------

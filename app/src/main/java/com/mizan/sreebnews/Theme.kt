@@ -312,9 +312,9 @@ fun FeedCard(
 @Composable
 fun SectionHeading(text: String, modifier: Modifier = Modifier) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(22.dp).height(2.dp).background(Noir.Gold))
+        Box(Modifier.width(22.dp).height(2.dp).background(C01.FocusRing))
         Spacer(Modifier.width(10.dp))
-        Text(text.uppercase(), color = Noir.Ivory, fontSize = 15.sp,
+        Text(text.uppercase(), color = C01.TextPrimary, fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = Logic.spacedFor(text, 2f).sp)
     }
@@ -420,7 +420,7 @@ fun Modifier.fanousFocus(focused: Boolean, radius: androidx.compose.ui.unit.Dp):
 fun FanousButton(
     text: String, modifier: Modifier = Modifier, primary: Boolean = false,
     selected: Boolean = false, compact: Boolean = false,
-    focusName: String = "",
+    focusName: String = "", cinematic: Boolean = false,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -433,10 +433,13 @@ fun FanousButton(
             // title+meta+buttons overflowed the fixed hero height
             // and the buttons clipped to label-less strips).
             .heightIn(min = if (compact) 34.dp else 44.dp)
-            .fanousFocus(focused, Noir.ButtonRadius)
+            .then(if (cinematic) Modifier else Modifier.fanousFocus(focused, Noir.ButtonRadius))
             .clip(shape)
             .background(
                 when {
+                    cinematic && focused -> C01.CardActive
+                    cinematic && (primary || selected) -> C01.PillActive
+                    cinematic -> C01.Card
                     primary && focused -> Noir.GoldLight
                     primary -> Noir.Gold
                     selected -> Noir.Gold.copy(alpha = 0.22f)
@@ -444,7 +447,10 @@ fun FanousButton(
                     else -> Color(0x99100C0B)
                 }
             )
-            .border(1.dp, when {
+            .border(if (cinematic && focused) 2.dp else 1.dp, when {
+                cinematic && focused -> C01.FocusRing
+                cinematic && (primary || selected) -> C01.FocusRing.copy(alpha = 0.55f)
+                cinematic -> C01.CardBorder
                 primary -> Color.Transparent
                 focused -> Noir.Gold
                 selected -> Noir.Gold
@@ -467,6 +473,7 @@ fun FanousButton(
         Text(
             label,
             color = when {
+                cinematic -> C01.TextPrimary
                 primary -> Noir.DarkOnGold
                 focused || selected -> Noir.GoldLight
                 else -> Noir.Ivory

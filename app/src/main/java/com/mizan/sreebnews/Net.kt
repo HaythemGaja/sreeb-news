@@ -667,6 +667,7 @@ object PrefsStore {
         sp.getStringSet("favLive", null)?.let { p.favLive = it.toMutableSet() }
         sp.getStringSet("watched", null)?.let { p.watched = it.toMutableSet() }
         p.category = sp.getString("category", "all") ?: "all"
+        Logic.decodeClips(sp.getString("watchedClips", "").orEmpty()).associateByTo(p.watchedClips) { it.videoId }
         sp.getString("watchedOrder", null)?.let { s ->
             p.watchedOrder = s.split(",").filter { it.isNotBlank() }
                 .toMutableList()
@@ -697,7 +698,7 @@ object PrefsStore {
 
     @Synchronized
     fun save(ctx: Context, p: UserPrefs) {
-        val watchedOrderCapped = p.watchedOrder.takeLast(800)
+        val watchedOrder = p.watchedOrder
         // Only the ordering hint is bounded. Pruning membership would put
         // previously watched videos back into search and the newscast.
         val watchedSet = p.watchedMembership()
@@ -721,7 +722,8 @@ object PrefsStore {
             .putStringSet("favLive", HashSet(p.favLive))
             .putStringSet("watched", watchedSet)
             .putString("category", p.category)
-            .putString("watchedOrder", watchedOrderCapped.joinToString(","))
+            .putString("watchedClips", Logic.encodeClips(p.watchedClips.values.toList()))
+            .putString("watchedOrder", watchedOrder.joinToString(","))
             .putString("scores", p.scores.entries.joinToString(";") { "${it.key}=${it.value}" })
             .putString("liveGroup", p.liveGroup)
             .putString("liveChannel", p.liveChannel)

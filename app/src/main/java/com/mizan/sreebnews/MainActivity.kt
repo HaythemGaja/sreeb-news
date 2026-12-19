@@ -176,8 +176,18 @@ fun SreebApp(appActive: Boolean = true) {
         value = index
     }
     val rail = remember(videoIndex, category, watchedVersion) { videoIndex?.rail(category, prefs.watched) }
-    val headlineMatches = remember(rail) {
-        rail?.first.orEmpty().associate { Logic.headlineKey(it.headline) to it.match }
+    // v1.27 (owner): the list mirrors the play queue — playing clip
+    // highlighted in place, then everything queued next in order, for
+    // the selected filter. Headline text is used where an article
+    // matches a queued clip; otherwise the clip's own title shows.
+    val queueEntries by produceState<List<Logic.HeadlineRailEntry>>(
+        emptyList(), headlines, queue, category, watchedVersion) {
+        val feed = headlines; val q = queue; val cat = category
+        val snapshot = prefs.snapshot()
+        value = withContext(Dispatchers.Default) { queueHeadlines(feed, q, snapshot, cat) }
+    }
+    val headlineMatches = remember(queueEntries) {
+        queueEntries.associate { Logic.headlineKey(it.headline) to it.match }
     }
     LaunchedEffect(rail, category) {
         val r = rail?.second ?: return@LaunchedEffect
@@ -568,7 +578,7 @@ fun SreebApp(appActive: Boolean = true) {
     fun playHeadline(h: Headline) {
         // Activate the exact video shown. Never re-match a changed pool on OK.
         val match = headlineMatches[Logic.headlineKey(h)] ?: return
-        if (match.exact) selectClip(match.clip)
+        selectClip(match.clip)
     }
 
     // Persist prefs (category, watched history, scores, headline positions) when leaving the app.
@@ -640,8 +650,9 @@ fun SreebApp(appActive: Boolean = true) {
                     onHeroIdx = { heroIdx = it },
                     onCategory = { selectCategory(it) },
                     onNeedMore = { refillQueue() },
-                    headlines = rail?.second?.items.orEmpty(),
-                    headlineNotice = rail?.second?.notice ?: "Matching video headlines…",
+                    headlines = queueEntries.map { it.headline },
+                    headlineNotice = if (queueEntries.isEmpty() && !loading)
+                        "Nothing queued — Refresh to load fresh clips." else "",
                     headlineMatches = headlineMatches,
                     headlineRestore = prefs.headlinePos[category],
                     onHeadlineFocused = { h, idx ->
@@ -671,15 +682,23 @@ fun SreebApp(appActive: Boolean = true) {
                             screen = Screen.SETUP
                         }
                     },
+                    onClipStarted = started@{ clip ->
+                        // v1.27: record on play start, not only at ENDED —
+                        // most clips are skipped before ending, so Watched
+                        // stayed empty. Persist clip metadata so history
+                        // lists even after the pool refreshes past it.
+                        val isNew = clip.videoId !in prefs.watched
+                        prefs.recordPlayback(clip)
+                        if (isNew) watchedVersion++
+                        save()
+                    },
                     onClipWatched = completed@{ clip ->
                         if (queue.getOrNull(heroIdx)?.videoId != clip.videoId) return@completed
                         prefs.scores[clip.sourceId] = Logic.updateScore(
                             prefs.scores[clip.sourceId] ?: 0.0, 0, true)
-                        if (prefs.watched.add(clip.videoId)) {
-                            watchedVersion++
-                            prefs.watchedOrder.remove(clip.videoId)
-                            prefs.watchedOrder.add(clip.videoId)
-                        }
+                        val wasNew = clip.videoId !in prefs.watched
+                        prefs.recordPlayback(clip)
+                        if (wasNew) watchedVersion++
                         val next = afterCompletion(queue, clip.videoId, prefs.watched, category)
                         queue = next.clips
                         heroIdx = next.index
@@ -735,7 +754,7 @@ fun SreebApp(appActive: Boolean = true) {
                         Toast.makeText(ctx, "Learning reset", Toast.LENGTH_SHORT).show()
                     },
                     onClearWatched = {
-                        prefs.watched.clear(); prefs.watchedOrder.clear(); watchedVersion++
+                        prefs.watched.clear(); prefs.watchedOrder.clear(); prefs.watchedClips.clear(); watchedVersion++
                         save(); rebuildQueueFromPool(); refresh()
                         Toast.makeText(ctx, "Watched history cleared",
                             Toast.LENGTH_SHORT).show()
@@ -867,6 +886,7 @@ class HomeArgs(
     val onToggleLive: (Boolean) -> Unit,
     val onTune: (LiveChannel) -> Unit,
     val onSavePrefs: () -> Unit,
+    val onClipStarted: (Clip) -> Unit = {},
 )
 
 class HomeState(prefs: UserPrefs) {
@@ -977,6 +997,7 @@ fun HomeScreen(
     onToggleLive: (Boolean) -> Unit = {},
     onTune: (LiveChannel) -> Unit = {},
     onSavePrefs: () -> Unit = {},
+    onClipStarted: (Clip) -> Unit = {},
 ) {
     val s = remember { HomeState(prefs) }
     val a = HomeArgs(
@@ -986,7 +1007,7 @@ fun HomeScreen(
         weather, diag, loading, statusMsg, onTab,
         onHeadline, onHeadlineInfo, onRefresh, onFinishSetup,
         onConfirmPlace, onClipWatched, allClips, onPlayClip, liveChannels,
-        liveController, liveMode, onToggleLive, onTune, onSavePrefs,
+        liveController, liveMode, onToggleLive, onTune, onSavePrefs, onClipStarted,
     )
     if (s.failCategory != category) {
         s.failCategory = category
@@ -1236,7 +1257,7 @@ internal fun HomeRail(s: HomeState, a: HomeArgs) {
             }
         } else {
             Column(Modifier.width(254.dp).fillMaxHeight()) {
-                RailTabs(s, a, "Headlines", "Up Next (${a.queue.size})")
+                RailTabs(s, a, "Playing Next (${a.queue.size})", "Up Next (${a.queue.size})")
                 if (s.rightRailTab == "upnext") {
                     LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
@@ -2031,7 +2052,7 @@ fun SettingsScreen(
             delay(120)
         }
     }
-    Column(Modifier.fillMaxSize().background(Noir.Ink)
+    Column(Modifier.fillMaxSize().background(C01.Canvas)
         .padding(horizontal = Noir.Margin, vertical = 10.dp)) {
         TopBar(prefs, weather)
         Spacer(Modifier.height(6.dp))
@@ -2042,13 +2063,13 @@ fun SettingsScreen(
             onTab = onTab,
         )
         Spacer(Modifier.height(10.dp))
-        Text("Settings", fontFamily = Noir.Serif, fontSize = 30.sp,
-            fontWeight = FontWeight.SemiBold, color = Noir.Ivory)
+        Text("Settings", fontSize = 30.sp,
+            fontWeight = FontWeight.ExtraBold, color = C01.TextPrimary)
         Text("Place: ${prefs.city}, ${prefs.region} " +
             "(${Countries.byCode(prefs.country).nameEn}) · " +
             "Languages: ${prefs.languages.joinToString()} · " +
             "Watched clips remembered: ${prefs.watched.size}",
-            color = Noir.Muted, fontSize = 14.sp,
+            color = C01.TextSecondary, fontSize = 14.sp,
             modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(16.dp))
         LazyColumn(Modifier.weight(1f),
@@ -2059,7 +2080,7 @@ fun SettingsScreen(
                     onDispose { firstAttached = false }
                 }
                 FanousButton("Redo setup (all steps)", primary = true,
-                    focusName = "settings-redo",
+                    cinematic = true, focusName = "settings-redo",
                     modifier = Modifier
                         .focusRequester(firstFocus)
                         .onFocusChanged { if (it.isFocused) settingsFocusSeen = true }
@@ -2076,12 +2097,12 @@ fun SettingsScreen(
             }
             itemsIndexed(setupStepNames) { idx, name ->
                 Row(Modifier.fillMaxWidth()
-                    .frostSurface(Noir.ButtonRadius)
+                    .clip(RoundedCornerShape(12.dp)).background(C01.Card).border(1.dp, C01.CardBorder, RoundedCornerShape(12.dp))
                     .padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(name, color = Noir.Ivory, fontSize = 16.sp,
+                    Text(name, color = C01.TextPrimary, fontSize = 16.sp,
                         modifier = Modifier.weight(1f))
-                    FanousButton("Change", focusName = "settings-change-$idx") { onSetupStep(idx) }
+                    FanousButton("Change", cinematic = true, focusName = "settings-change-$idx") { onSetupStep(idx) }
                 }
             }
             item {
@@ -2089,8 +2110,8 @@ fun SettingsScreen(
             }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    FanousButton("Reset learning", focusName = "settings-reset") { onResetLearning() }
-                    FanousButton("Clear watched history", focusName = "settings-clear") { onClearWatched() }
+                    FanousButton("Reset learning", cinematic = true, focusName = "settings-reset") { onResetLearning() }
+                    FanousButton("Clear watched history", cinematic = true, focusName = "settings-clear") { onClearWatched() }
                 }
             }
             item {
@@ -2102,13 +2123,13 @@ fun SettingsScreen(
                 Column {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         FanousButton("Player B — youtube-nocookie (default)",
-                            focusName = "settings-player-b",
+                            cinematic = true, focusName = "settings-player-b",
                             selected = variant == 1) {
                             variant = 1; prefs.playerVariant = 1
                             prefs.playerVariantChosen = true; onSave()
                         }
                         FanousButton("Player A — youtube.com",
-                            focusName = "settings-player-a",
+                            cinematic = true, focusName = "settings-player-a",
                             selected = variant == 0) {
                             variant = 0; prefs.playerVariant = 0
                             prefs.playerVariantChosen = true; onSave()
@@ -2117,7 +2138,7 @@ fun SettingsScreen(
                     Text("Player B is the default — it plays on this TV. " +
                         "If My Newscast has sound but no picture, switch " +
                         "player and play again.",
-                        color = Noir.Muted, fontSize = 13.sp,
+                        color = C01.TextSecondary, fontSize = 13.sp,
                         modifier = Modifier.padding(top = 6.dp))
                 }
             }
@@ -2131,12 +2152,12 @@ fun SettingsScreen(
                         FanousButton(
                             if (ytSignedIn) "YouTube: signed in ✓"
                             else "Sign in to YouTube",
-                            focusName = "settings-youtube-signin",
+                            cinematic = true, focusName = "settings-youtube-signin",
                             selected = ytSignedIn) {
                             showYouTubeSignIn = true
                         }
                         if (ytSignedIn) FanousButton("Sign out",
-                            focusName = "settings-youtube-signout") {
+                            cinematic = true, focusName = "settings-youtube-signout") {
                             YouTubeSession.signOut {
                                 ytSignedIn = YouTubeSession.isSignedIn()
                             }
@@ -2147,26 +2168,26 @@ fun SettingsScreen(
                         "handles the login; Sreeb never sees your " +
                         "password and the session stays on this TV. " +
                         "The app works signed out too.",
-                        color = Noir.Muted, fontSize = 13.sp,
+                        color = C01.TextSecondary, fontSize = 13.sp,
                         modifier = Modifier.padding(top = 6.dp))
                 }
             }
             item {
-                Text(diag, color = Noir.Caption, fontSize = 13.sp,
+                Text(diag, color = C01.TextDim, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.26 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.27 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. Account optional; session stays on this TV.",
-                    color = Noir.Muted, fontSize = 13.sp,
+                    color = C01.TextSecondary, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 6.dp))
             }
         }
         Spacer(Modifier.height(12.dp))
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Noir.Line))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(C01.Divider))
         Row(Modifier.padding(top = 12.dp)) {
-            FanousButton("← Back to Home", primary = true, focusName = "settings-back") { onBack() }
+            FanousButton("← Back to Home", primary = true, cinematic = true, focusName = "settings-back") { onBack() }
         }
     }
 }

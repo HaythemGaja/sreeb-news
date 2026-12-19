@@ -178,11 +178,11 @@ class LiveController(private val ctx: Context) {
     fun play(ch: LiveChannel, afterFailure: Boolean = false) {
         if (!afterFailure) onUserTune()
         val prev = preview
-        if (prev != null && Logic.normalizeLiveName(prev.name) != Logic.normalizeLiveName(ch.name)) {
+        if (prev != null && prev.normalizedName != ch.normalizedName) {
             lastChannel = prev
         }
         preview = ch
-        activeUrls = Logic.orderedLiveUrls(ch.urls.filter { Logic.isHttpResource(it) }, urlMemory(Logic.normalizeLiveName(ch.name)))
+        activeUrls = Logic.orderedLiveUrls(ch.urls.filter { Logic.isHttpResource(it) }, urlMemory(ch.normalizedName))
         if (activeUrls.isEmpty()) {
             stop()
             mainHandler.post { if (preview == ch && !isPlaying) onChannelFailed(ch) }
@@ -216,8 +216,10 @@ class LiveController(private val ctx: Context) {
                         return
                     }
                     val mp = requireNotNull(vlcPlayer)
-                    mp.setEventListener(null)
-                    mp.stop()
+                    // v1.27 ANR fix: assigning new media stops the old
+                    // stream natively; explicit mp.stop() here blocked
+                    // the main thread for seconds on zap (input-dispatch
+                    // ANRs on the owner's TV).
                     mp.setEventListener { event ->
                         when (event.type) {
                             MediaPlayer.Event.Playing -> mainHandler.post { reportReady(id, next.engine) }
@@ -252,7 +254,7 @@ class LiveController(private val ctx: Context) {
         cancelTimeout()
         val channel = preview ?: return
         activeUrls.getOrNull(attempt?.urlIndex ?: -1)?.let { url ->
-            onUrlWorked(Logic.normalizeLiveName(channel.name), url)
+            onUrlWorked(channel.normalizedName, url)
         }
     }
 
@@ -317,27 +319,36 @@ class LiveController(private val ctx: Context) {
         play(target)
     }
 
+    private var pendingZap: Runnable? = null
     fun zap(delta: Int, list: List<LiveChannel>) {
         if (list.isEmpty()) return
-        val cur = list.indexOfFirst {
-            Logic.normalizeLiveName(it.name) ==
-                Logic.normalizeLiveName(preview?.name ?: "")
-        }
+        val curName = preview?.normalizedName ?: ""
+        val cur = list.indexOfFirst { it.normalizedName == curName }
         val nextIdx = Logic.zapStep(list.size, cur, delta)
         if (nextIdx < 0) return
         val next = list[nextIdx]
         focusedChannel = next
         showOverlay = true
-        play(next)
+        // v1.27 ANR fix: coalesce rapid zaps — update selection now,
+        // start the stream once the remote settles (250ms), so holding
+        // CH+/- cannot stack synchronous libVLC tunes on the main thread.
+        pendingZap?.let(mainHandler::removeCallbacks)
+        preview = next
+        pendingZap = Runnable { play(next) }.also { mainHandler.postDelayed(it, 250) }
     }
 
     private fun releaseVlc() {
         vlcActive = false
-        try { vlcPlayer?.setEventListener(null); vlcPlayer?.stop() } catch (_: Throwable) { }
-        detachSurface()
-        try { vlcPlayer?.release() } catch (_: Throwable) { }
-        try { vlc?.release() } catch (_: Throwable) { }
+        val mp = vlcPlayer; val engine = vlc
         vlcPlayer = null; vlc = null
+        detachSurface()
+        // v1.27 ANR fix: libVLC stop/release can block for seconds;
+        // never on the main thread.
+        if (mp != null || engine != null) Thread {
+            try { mp?.setEventListener(null); mp?.stop() } catch (_: Throwable) { }
+            try { mp?.release() } catch (_: Throwable) { }
+            try { engine?.release() } catch (_: Throwable) { }
+        }.start()
     }
 
     /** Stop playback but keep the preview selection: leaving the
@@ -346,6 +357,7 @@ class LiveController(private val ctx: Context) {
      *  Returning to Live, OK on the channel resumes it. */
     fun stop() {
         ++generation
+        pendingZap?.let(mainHandler::removeCallbacks); pendingZap = null
         cancelTimeout()
         attempt = null
         ready = false

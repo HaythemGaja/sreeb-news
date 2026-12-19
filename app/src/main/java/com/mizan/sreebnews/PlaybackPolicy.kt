@@ -92,3 +92,49 @@ internal class VideoHeadlines(
         return shown to Logic.HeadlineRail(shown.map { it.headline }, exact.size, fallback, notice)
     }
 }
+
+internal fun UserPrefs.recordPlayback(clip: Clip) {
+    watched.add(clip.videoId)
+    watchedOrder.remove(clip.videoId)
+    watchedOrder.add(clip.videoId)
+    watchedClips[clip.videoId] = clip
+}
+
+internal fun newsWindow(clips: List<Clip>, now: Long): List<Clip> {
+    // 72h preferred; widen to 7d, hard cap 30d — never years-old
+    for (hours in listOf(72, 120, 168, 720)) {
+        val recent = clips.filter {
+            it.publishedMs > 0 && it.publishedMs in (now - hours * 3_600_000L)..now
+        }
+        if (recent.isNotEmpty()) return recent.sortedByDescending { it.publishedMs }
+    }
+    return emptyList()
+}
+
+// The queue already enforces category, age and source eligibility. Reserve exact
+// matches before assigning related articles, then fill gaps with video titles.
+internal fun queueHeadlines(feed: List<Headline>, queue: List<Clip>, prefs: UserPrefs,
+                            category: String): List<Logic.HeadlineRailEntry> {
+    val history = category == "watched"
+    val articles = when (category) {
+        "watched" -> emptyList()
+        "all", "recent" -> feed
+        else -> Logic.filterHeadlines(feed, prefs, category)
+    }.distinctBy(Logic::headlineKey)
+    val exact = if (history) emptyList() else
+        VideoHeadlines(articles, queue, prefs, false).rail("all").first
+    val byVideo = exact.associateBy { it.match.clip.videoId }.toMutableMap()
+    val reserved = exact.mapTo(hashSetOf()) { Logic.headlineKey(it.headline) }
+    for (article in articles) {
+        if (Logic.headlineKey(article) in reserved) continue
+        val sources = Logic.headlineSourceIds(article.source)
+        val candidates = queue.filter { it.videoId !in byVideo && it.sourceId in sources }
+        val clip = candidates.maxByOrNull { Logic.titleSimilarity(article.title, it.title) } ?: continue
+        byVideo[clip.videoId] = Logic.HeadlineRailEntry(article, Logic.HeadlineMatch(clip, false))
+    }
+    return queue.map { c ->
+        byVideo[c.videoId] ?: Logic.HeadlineRailEntry(
+            Headline(c.title, "", c.sourceName, "video:${c.videoId}", c.publishedMs, c.thumb),
+            Logic.HeadlineMatch(c, true))
+    }
+}

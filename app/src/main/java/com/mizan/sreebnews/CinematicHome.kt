@@ -56,6 +56,7 @@ internal fun CinematicHome(s: HomeState, a: HomeArgs) {
                 if (!s.isScrubbing && position >= 0) s.posSec = position
                 if (duration > 0) s.durSec = duration
             },
+            onStarted = a.onClipStarted,
             onWatched = a.onClipWatched,
             onStatus = { status, failed ->
                 s.playerStatus = status
@@ -245,7 +246,7 @@ internal fun StoryRow(h: Headline, clip: Clip?, playing: Boolean) {
         Column(Modifier.weight(1f).padding(start = 9.dp)) {
             Text(h.title, color = Color.White, fontSize = 13.sp, lineHeight = 15.sp,
                 fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Text(h.source, color = if (playing) Mint else C01.TextSecondary, maxLines = 1,
+            Text(listOf(h.source, Logic.relativeAge(clip?.publishedMs ?: h.publishedMs, System.currentTimeMillis())).filter { it.isNotBlank() }.joinToString(" · "), color = if (playing) Mint else C01.TextSecondary, maxLines = 1,
                 fontSize = 10.sp, lineHeight = 12.sp, overflow = TextOverflow.Ellipsis)
         }
     }
