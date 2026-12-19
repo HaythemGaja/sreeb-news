@@ -183,7 +183,7 @@ data class FetchReport(
 object Repository {
 
     /** Sources that can actually queue for this user. */
-    fun activeSources(prefs: UserPrefs): List<Source> = Catalog.sources.filter {
+    fun activeSources(prefs: UserPrefs): List<Source> = V128.allSources(prefs).filter {
         it.id in prefs.enabledSources && it.id !in prefs.hiddenSources &&
             it.language in prefs.languages && Logic.isRelevant(it, prefs)
     }
@@ -216,6 +216,49 @@ object Repository {
         }
         return emptyList<Clip>() to false
     }
+
+    data class ResolvedChannel(val channelId: String, val name: String,
+        val avatar: String, val clipCount: Int, val latestTitle: String)
+
+    /** Resolve ID/@handle/URL without an API key: public channel page
+     *  for handles, then validate the public feed has videos. */
+    suspend fun resolveChannel(raw: String): Result<ResolvedChannel> =
+        withContext(Dispatchers.IO) {
+            val input = V128.parseChannelInput(raw)
+                ?: return@withContext Result.failure(IllegalArgumentException(
+                    "Enter a channel ID (UC…), @handle, or channel URL"))
+            var channelId = input.channelId
+            var name = ""; var avatar = ""
+            if (channelId == null) {
+                val handle = input.handle!!
+                val html = Net.fetch("https://www.youtube.com/$handle", 12000)
+                    ?: return@withContext Result.failure(
+                        IllegalStateException("Could not reach YouTube for $handle"))
+                channelId = V128.extractChannelId(html)
+                    ?: return@withContext Result.failure(
+                        IllegalArgumentException("No channel found for $handle"))
+                name = V128.extractOg(html, "og:title").removeSuffix(" - YouTube")
+                avatar = V128.extractOg(html, "og:image")
+            }
+            val probe = Source(V128.customSourceId(channelId),
+                name.ifBlank { "Channel" }, channelId, "en", "US", Level.WORLD)
+            var clips = emptyList<Clip>()
+            for (url in Logic.feedUrls(channelId)) {
+                val text = Net.fetch(url, FEED_TIMEOUT_MS) ?: continue
+                clips = Logic.parseYouTubeFeed(text, probe)
+                if (clips.isNotEmpty()) {
+                    if (name.isBlank()) name = Regex("<author>\\s*<name>([^<]+)</name>")
+                        .find(text)?.groupValues?.get(1)?.let { Logic.unescape(it) } ?: ""
+                    break
+                }
+            }
+            if (clips.isEmpty()) return@withContext Result.failure(
+                IllegalArgumentException(
+                    "Channel found, but its feed has no playable videos"))
+            Result.success(ResolvedChannel(channelId,
+                name.ifBlank { clips.first().sourceName }, avatar,
+                clips.size, clips.first().title))
+        }
 
     /** One source's clips on demand (headline OK -> play). */
     suspend fun loadSourceClips(ctx: Context, src: Source): List<Clip> =
@@ -690,6 +733,12 @@ object PrefsStore {
         }
         p.playbackSpeed = sp.getFloat("playbackSpeed", 1f).takeIf { it > 0f } ?: 1f
         p.ccEnabled = sp.getBoolean("ccEnabled", false)
+        p.idleFullscreenSec = sp.getInt("idleFullscreenSec", 60)
+            .takeIf { it in setOf(0, 30, 60, 120, 300) } ?: 60
+        p.defaultQuality = sp.getString("defaultQuality", "auto")
+            ?.takeIf { q -> V128.qualityOptions.any { it.first == q } } ?: "auto"
+        p.customSources = V128.decodeCustomSources(sp.getString("customSources", "").orEmpty())
+        p.weatherPrimaryF = sp.getBoolean("weatherPrimaryF", true)
         // First v1.1 load over v1.0 data: enable new relevant sources.
         if (!sp.getBoolean("v11", false) && sp.contains("enabledSources"))
             Logic.migrateEnabled(p)
@@ -734,6 +783,10 @@ object PrefsStore {
                 p.headlinePos.entries.joinToString("\n") { "${it.key}\t${it.value}" })
             .putFloat("playbackSpeed", p.playbackSpeed)
             .putBoolean("ccEnabled", p.ccEnabled)
+            .putInt("idleFullscreenSec", p.idleFullscreenSec)
+            .putString("defaultQuality", p.defaultQuality)
+            .putString("customSources", V128.encodeCustomSources(p.customSources))
+            .putBoolean("weatherPrimaryF", p.weatherPrimaryF)
             .apply()
     }
 }

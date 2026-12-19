@@ -79,7 +79,51 @@ private fun HomeState.liveRemote(code: Int, a: HomeArgs): Boolean {
     return true
 }
 
+private fun HomeState.focusFor(id: String): FocusRequester = when (id) {
+    "home-stage" -> stageFocus
+    "home-prev" -> prevFocus
+    "home-next" -> nextFocus
+    "home-cc" -> ccFocus
+    "home-speed" -> speedFocus
+    "home-quality" -> qualityFocus
+    "home-refresh" -> refreshFocus
+    "home-fullscreen" -> fullscreenFocus
+    "nav-home" -> homeNavFocus
+    "tab-live" -> liveNavFocus
+    "nav-recent" -> recentNavFocus
+    "nav-watched" -> watchedNavFocus
+    "nav-search" -> searchNavFocus
+    "tab-settings" -> settingsNavFocus
+    "nav-location" -> placeFocus
+    "rail-primary" -> railFocus
+    "rail-secondary" -> alternateFocus
+    else -> when {
+        id.startsWith("category-") ->
+            catRequesters[id.removePrefix("category-")] ?: playFocus
+        id.startsWith("headline-") ->
+            headRequesters[id.removePrefix("headline-").toIntOrNull() ?: 0]
+                ?: resolveHeadFocus()
+        else -> playFocus
+    }
+}
+
 private fun HomeState.remote(code: Int, a: HomeArgs): Boolean {
+    // v1.28 idle fullscreen: first input only exits, never acts.
+    if (idleFullscreen) {
+        idleFullscreen = false
+        if (a.liveMode) {
+            a.liveController?.maximized = false
+            a.liveController?.showOverlay = true
+            pendingFocus = stageFocus
+        } else {
+            fullscreen = false
+            pendingFocus = preIdleFocus ?: playFocus
+        }
+        preIdleFocus = null
+        wake()
+        Log.i("SreebNav", "idle fullscreen exit")
+        return true
+    }
     if (searchMode) {
         if (code != KeyEvent.KEYCODE_BACK) return false
         searchMode = false
@@ -113,6 +157,31 @@ internal fun HomeRemote(s: HomeState, a: HomeArgs) {
             (s.fullscreen || s.currentFocus == "home-play" || s.currentFocus == "home-stage")) {
             delay(5000)
             s.awake = false
+        }
+    }
+    // v1.28: idle -> fullscreen while watching Home/Live only.
+    // Settings/Search/setup/sign-in are other screens/modes, excluded.
+    LaunchedEffect(s, a.prefs.idleFullscreenSec) {
+        if (KeyBus.lastInputMs == 0L) KeyBus.lastInputMs = System.currentTimeMillis()
+        while (true) {
+            delay(1000)
+            val args = latest
+            val live = args.liveController
+            if (args.liveMode && live?.isPlaying == true) live.refreshQuality()
+            val eligible = args.appActive && !s.searchMode && !s.idleFullscreen &&
+                if (args.liveMode) live?.isPlaying == true && !live.maximized &&
+                    !live.paused
+                else s.hero != null && !s.fullscreen && !s.paused && !s.playerFailed
+            if (V128.idleDue(KeyBus.lastInputMs, System.currentTimeMillis(),
+                    args.prefs.idleFullscreenSec, eligible)) {
+                s.preIdleFocus = s.focusFor(s.currentFocus)
+                s.idleFullscreen = true
+                if (args.liveMode) {
+                    live?.maximized = true
+                    live?.showOverlay = false
+                } else s.fullscreen = true
+                Log.i("SreebNav", "idle fullscreen enter live=${args.liveMode}")
+            }
         }
     }
     LaunchedEffect(s.pendingFocus, s.searchMode, a.liveMode) {

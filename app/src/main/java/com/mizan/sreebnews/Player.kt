@@ -102,6 +102,8 @@ fun HomePlayer(
     appActive: Boolean = true, startSeconds: Double = 0.0,
     playbackRate: Float = 1f, ccEnabled: Boolean = false,
     seekRequest: Pair<Int, Double>? = null,
+    quality: String = "auto",
+    onQuality: (String) -> Unit = {},
     retry: Int = 0,
     onPosition: (Double, Double) -> Unit = { _, _ -> },
     onStarted: (Clip) -> Unit = {},
@@ -133,6 +135,8 @@ fun HomePlayer(
     val started by rememberUpdatedState(onStarted)
     val watched by rememberUpdatedState(onWatched)
     val progress by rememberUpdatedState(onPosition)
+    val qualityNow by rememberUpdatedState(quality)
+    val reportQuality by rememberUpdatedState(onQuality)
 
     fun fail(reason: MiniFailure, code: Int = 0) {
         if (terminal) return
@@ -149,7 +153,7 @@ fun HomePlayer(
                 "api" -> apiLoaded = true
                 "ready" -> {
                     ready = true
-                    web?.evaluateJavascript("setPlayerOptions($token,$rate,${if (captions) 1 else 0});" +
+                    web?.evaluateJavascript("setPlayerOptions($token,$rate,${if (captions) 1 else 0},'$qualityNow');" +
                         "setNativePlayback($token,$foreground);", null)
                 }
                 "api-error" -> fail(MiniFailure.API)
@@ -191,7 +195,7 @@ fun HomePlayer(
             view.loadDataWithBaseURL(YOUTUBE_APP_ORIGIN,
                 embedHtml(clip.videoId, host, muted = true, unmuteOnPlay = true,
                     startSeconds = startSeconds, miniToken = token,
-                    ccEnabled = captions, initialRate = rate), "text/html", "utf-8", null)
+                    ccEnabled = captions, initialRate = rate, initialQuality = qualityNow), "text/html", "utf-8", null)
         }
     }
     LaunchedEffect(web, token, appActive, terminal) {
@@ -201,8 +205,9 @@ fun HomePlayer(
         view.evaluateJavascript("if(window.setNativePlayback)setNativePlayback($token,${appActive && !terminal});", null)
         if (!appActive) view.onPause()
     }
-    LaunchedEffect(web, token, ready, captions, rate) {
-        if (ready) web?.evaluateJavascript("setPlayerOptions($token,$rate,${if (captions) 1 else 0});", null)
+    LaunchedEffect(web, token, ready, captions, rate, quality) {
+        if (ready) web?.evaluateJavascript(
+            "setPlayerOptions($token,$rate,${if (captions) 1 else 0},'$qualityNow');", null)
     }
     LaunchedEffect(web, token, ready, seekRequest) {
         val target = seekRequest?.second?.takeIf { it.isFinite() && it >= 0 } ?: return@LaunchedEffect
@@ -256,6 +261,8 @@ fun HomePlayer(
                             eventHandler(a.intAt(0), a.stringAt(1), a.intAt(2)) }
                         "onMiniPosition" -> post {
                             progressHandler(a.intAt(0), a.doubleAt(1), a.doubleAt(2)) }
+                        "onQuality" -> post {
+                            if (a.intAt(0) == token) reportQuality(a.stringAt(1)) }
                     }
                 }
             }

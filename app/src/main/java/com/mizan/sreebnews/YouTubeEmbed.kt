@@ -36,6 +36,7 @@ internal fun embedHtml(
     videoId: String, host: String, muted: Boolean = false, startSeconds: Double = 0.0,
     unmuteOnPlay: Boolean = false, miniToken: Int? = null, ccEnabled: Boolean = false,
     initialRate: Float = 1f, initiallyActive: Boolean = true,
+    initialQuality: String = "auto",
 ): String {
     val safeId = safeYtId(videoId)
     val start = startSeconds.takeIf { it.isFinite() && it > 0 }?.toInt() ?: 0
@@ -49,14 +50,24 @@ var player, ready = false, mini = ${miniToken != null}, token = ${miniToken ?: 0
 var wantsPlayback = !mini && $initiallyActive;
 var wantSound = $unmuteOnPlay, startMuted = $muted;
 var wantCc = ${if (ccEnabled) 1 else 0}, desiredRate = ${initialRate.takeIf { it.isFinite() && it > 0f } ?: 1f};
+var desiredQuality = '${initialQuality.filter { it.isLetterOrDigit() }}';
 function applyOptions(){
   if(!ready) return;
   try { player.setPlaybackRate(desiredRate); } catch(x){}
   try { if(wantCc) player.loadModule('captions'); else player.unloadModule('captions'); } catch(x){}
+  // Advisory only: YouTube may ignore; actual is reported back.
+  try { if(desiredQuality && desiredQuality !== 'auto') player.setPlaybackQuality(desiredQuality); } catch(x){}
+  reportQuality();
 }
-function setPlayerOptions(expectedToken, rate, cc){
+function setPlayerOptions(expectedToken, rate, cc, quality){
   if(!mini || expectedToken !== token) return;
-  desiredRate = rate; wantCc = cc; applyOptions();
+  desiredRate = rate; wantCc = cc;
+  if(quality) desiredQuality = quality;
+  applyOptions();
+}
+function reportQuality(){
+  if(!mini || !ready) return;
+  try { bridge('onQuality', [token, player.getPlaybackQuality() || '']); } catch(x){}
 }
 function bridge(m, a){ try{ Android.postMessage(JSON.stringify({m:m, a:a || []})); }catch(x){} }
 function report(event, value){ if(mini) bridge('onMiniEvent', [token, event, value || 0]); }
@@ -119,6 +130,7 @@ function onYouTubeIframeAPIReady(){
       else { bridge('onState', [e.data]); if(e.data === 0) bridge('onEnded', [(player.getVideoData() || {}).video_id || '']); }
     },
     onAutoplayBlocked:function(){ if(wantsPlayback && !document.hidden) report('blocked', 0); },
+    onPlaybackQualityChange:function(e){ reportQuality(); },
     onError:function(e){ if(mini) report('error',e.data); else bridge('onError', [e.data]); }
   }});
 }

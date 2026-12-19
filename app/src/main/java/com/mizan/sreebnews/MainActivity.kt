@@ -790,8 +790,8 @@ fun TopBar(prefs: UserPrefs, weather: Repository.Weather?) {
             color = Noir.Muted, fontSize = 15.sp, letterSpacing = 1.sp)
         Spacer(Modifier.weight(1f))
         weather?.let {
-            val f = it.tempC * 9 / 5 + 32
-            Text("${f.toInt()}°F ${Logic.weatherLabel(it.code)}   ",
+            Text(V128.tempBoth(it.tempC, prefs.weatherPrimaryF) +
+                " ${Logic.weatherLabel(it.code)}   ",
                 color = Noir.GoldLight, fontSize = 16.sp)
         }
         ClockText()
@@ -893,6 +893,11 @@ class HomeState(prefs: UserPrefs) {
     var focusedHeadline by mutableStateOf<Headline?>(null)
     var playbackSpeed by mutableFloatStateOf(prefs.playbackSpeed.takeIf { it > 0f } ?: 1f)
     var ccEnabled by mutableStateOf(prefs.ccEnabled)
+    var quality by mutableStateOf(prefs.defaultQuality)
+    var actualQuality by mutableStateOf("")
+    val qualityFocus = FocusRequester()
+    var idleFullscreen by mutableStateOf(false)
+    var preIdleFocus: FocusRequester? = null
     var searchMode by mutableStateOf(false)
     var searchQuery by mutableStateOf("")
     var liveFavOnly by mutableStateOf(false)
@@ -1096,6 +1101,8 @@ fun HomeScreen(
         s.scrubValue = 0f
         s.seekClip = null
         s.retryStart = null
+        s.actualQuality = ""
+        s.quality = a.prefs.defaultQuality
         if (s.hero == null || a.liveMode) { s.playerStatus = ""; s.playerFailed = false }
         if (s.hero == null || a.liveMode) s.fullscreen = false
         s.wake()
@@ -1274,7 +1281,7 @@ internal fun HomeRail(s: HomeState, a: HomeArgs) {
                             val idx = iv.index; val c = iv.value
                             val isCurrent = idx == s.safeIdx
                             val isWatched = c.videoId in a.prefs.watched
-                            val age = Logic.relativeAge(c.publishedMs, System.currentTimeMillis())
+                            val age = V128.publishedLabel(c.publishedMs, System.currentTimeMillis())
                             FeedCard(
                                 Modifier.fillMaxWidth().height(78.dp)
                                     .focusProperties {
@@ -1304,9 +1311,7 @@ internal fun HomeRail(s: HomeState, a: HomeArgs) {
                                             maxLines = 2, overflow = TextOverflow.Ellipsis,
                                         )
                                         Spacer(Modifier.weight(1f))
-                                        if (age.isNotEmpty()) {
-                                            Text(age, color = C01.TextDim, fontSize = 11.sp, maxLines = 1)
-                                        }
+                                        Text(age, color = C01.TextDim, fontSize = 11.sp, maxLines = 1)
                                     }
                                     Box(
                                         Modifier.width(64.dp).height(52.dp)
@@ -2172,11 +2177,12 @@ fun SettingsScreen(
                         modifier = Modifier.padding(top = 6.dp))
                 }
             }
+            item { SettingsV128(prefs, onSave) }
             item {
                 Text(diag, color = C01.TextDim, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.27 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.28 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. Account optional; session stays on this TV.",

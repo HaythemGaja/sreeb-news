@@ -420,8 +420,8 @@ object Logic {
     /** A source joins the user's newscast when it is world, from the
      *  selected country (local or national), or from a followed country. */
     fun isRelevant(src: Source, prefs: UserPrefs): Boolean =
-        src.level == Level.WORLD || src.country == prefs.country ||
-            src.country in prefs.followCountries
+        V128.isCustom(src) || src.level == Level.WORLD ||
+            src.country == prefs.country || src.country in prefs.followCountries
 
     /** Queue tier: 0 local (your region), 1 local (your country),
      *  2 national, 3 followed country, 4 world. */
@@ -449,7 +449,7 @@ object Logic {
     /** Grouped sources for the sources step: Local, National, followed, World.
      *  Language-filtered like v1.0. Headers are display-only. */
     fun groupedSources(prefs: UserPrefs): List<Pair<String, List<Source>>> {
-        val visible = Catalog.sources.filter {
+        val visible = V128.allSources(prefs).filter {
             it.language in prefs.languages && isRelevant(it, prefs)
         }
         val groups = mutableListOf<Pair<String, List<Source>>>()
@@ -473,8 +473,10 @@ object Logic {
             if (followed.isNotEmpty())
                 groups.add("Places you follow — ${Countries.byCode(code).nameEn}" to followed)
         }
-        val world = visible.filter { it.level == Level.WORLD }
+        val world = visible.filter { it.level == Level.WORLD && !V128.isCustom(it) }
         if (world.isNotEmpty()) groups.add("World" to world)
+        val custom = visible.filter { V128.isCustom(it) }
+        if (custom.isNotEmpty()) groups.add("Your sources" to custom)
         return groups
     }
 
@@ -524,7 +526,7 @@ object Logic {
         data class Scored(val clip: Clip, val score: Double)
         val scored = mutableListOf<Scored>()
         for ((srcId, clips) in clipsBySource) {
-            val src = Catalog.byId(srcId) ?: continue
+            val src = V128.sourceById(prefs, srcId) ?: continue
             if (srcId in prefs.hiddenSources) continue
             if (srcId !in prefs.enabledSources) continue
             if (src.language !in prefs.languages) continue
@@ -1074,7 +1076,7 @@ object Logic {
     fun isEligibleSource(sourceId: String, prefs: UserPrefs): Boolean {
         if (sourceId in prefs.hiddenSources || sourceId !in prefs.enabledSources)
             return false
-        val src = Catalog.byId(sourceId) ?: return false
+        val src = V128.sourceById(prefs, sourceId) ?: return false
         return src.language in prefs.languages && isRelevant(src, prefs)
     }
 
@@ -1084,7 +1086,7 @@ object Logic {
             prefs.followCountries.sorted().joinToString(",")
         synchronized(classifyCache) { classifyCache[key]?.let { return it } }
         val out = mutableSetOf("all")
-        val src = Catalog.byId(clip.sourceId)
+        val src = V128.sourceById(prefs, clip.sourceId)
         if (src != null) {
             when {
                 src.country == prefs.country && src.level == Level.LOCAL ->

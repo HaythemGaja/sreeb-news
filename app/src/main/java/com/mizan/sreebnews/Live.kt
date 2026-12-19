@@ -77,6 +77,7 @@ class LiveController(private val ctx: Context) {
     var maximized by mutableStateOf(false)
     var showOverlay by mutableStateOf(true)
     var engineName by mutableStateOf("none")
+    var qualityLabel by mutableStateOf("")
     var isPlaying by mutableStateOf(false)
     private var attempt: Logic.LiveAttempt? = null
     private var generation = 0L
@@ -138,6 +139,26 @@ class LiveController(private val ctx: Context) {
         exo = p; engineName = "ExoPlayer"
         Log.i("SreebLive", "ExoPlayer fallback engine started")
         return p
+    }
+
+    /** Actual reported stream resolution/bitrate; blank if unknown. */
+    fun refreshQuality() {
+        qualityLabel = runCatching {
+            val exoSize = exo?.videoSize
+            if (exoSize != null && exoSize.width > 0)
+                V128.liveQualityLabel(exoSize.width, exoSize.height)
+            else {
+                val media = vlcPlayer?.media
+                val track = if (media == null) null else
+                    (0 until media.trackCount).firstNotNullOfOrNull {
+                        media.getTrack(it) as?
+                            org.videolan.libvlc.interfaces.IMedia.VideoTrack
+                    }
+                if (track == null) "" else V128.liveQualityLabel(
+                    track.width, track.height,
+                    if (track.bitrate > 0) track.bitrate / 1000 else 0)
+            }
+        }.getOrDefault("")
     }
 
     fun updateSurfaceSize(w: Int, h: Int) {
@@ -902,6 +923,8 @@ fun LiveFullscreen(
                                 fontWeight = FontWeight.SemiBold, color = Noir.Ivory,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("Now: ${ch.name} live" +
+                                controller.qualityLabel.let {
+                                    if (it.isBlank()) "" else "   ·   $it" } +
                                 (nextCh?.let { "   ·   Next channel: ${it.name}" } ?: ""),
                                 color = Noir.IvorySoft, fontSize = 14.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)

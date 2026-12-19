@@ -229,6 +229,10 @@ data class UserPrefs(
     // Concept 01: persisted playback speed and closed captions preference.
     var playbackSpeed: Float = 1f,
     var ccEnabled: Boolean = false,
+    var idleFullscreenSec: Int = 60,
+    var defaultQuality: String = "auto",
+    var customSources: MutableList<Source> = mutableListOf(),
+    var weatherPrimaryF: Boolean = true,
 ) {
     /** Deep copy mutable collections on Main before background IO save. */
     fun snapshot(): UserPrefs = copy(
@@ -245,6 +249,7 @@ data class UserPrefs(
         watchedOrder = watchedOrder.toMutableList(),
         liveUrlMemory = liveUrlMemory.toMutableMap(),
         headlinePos = headlinePos.toMutableMap(),
+        customSources = customSources.toMutableList(),
     )
 }
 

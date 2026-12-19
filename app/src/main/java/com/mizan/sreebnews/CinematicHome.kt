@@ -51,6 +51,8 @@ internal fun CinematicHome(s: HomeState, a: HomeArgs) {
             startSeconds = s.retryStart?.takeIf { it.first == clip.videoId }?.second ?: 0.0,
             playbackRate = s.playbackSpeed, ccEnabled = s.ccEnabled,
             seekRequest = if (s.seekClip == clip.videoId) s.seekSeq to s.seekTarget else null,
+            quality = s.quality,
+            onQuality = { s.actualQuality = it },
             retry = s.retry,
             onPosition = { position, duration ->
                 if (!s.isScrubbing && position >= 0) s.posSec = position
@@ -92,6 +94,9 @@ internal fun CinematicHome(s: HomeState, a: HomeArgs) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
             Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(
                 listOf(Color.Transparent, Ink.copy(.96f)))).padding(32.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    HubClock(a)
+                }
                 StageCaption(s, a)
                 Text("◀ ▶  Seek 10s      OK  " + (if (s.playerFailed) "Retry" else if (s.paused) "Play" else "Pause") +
                     "      CH + / −  Next / Previous      Back  Home", color = Color.White, fontSize = 13.sp)
@@ -148,21 +153,25 @@ private fun HomeSidebar(s: HomeState, a: HomeArgs) {
             bloomingtonSuggestion(a.prefs) != null -> "Use Bloomington"
             else -> "Set location"
         }
-        val temp = a.weather?.let { "  ${(it.tempC * 1.8 + 32).roundToInt()}°F" }.orEmpty()
-        HubButton(place + temp, "nav-location", s, false,
+        HubButton(place, "nav-location", s, false,
             Modifier.widthIn(max = 165.dp).focusRequester(s.placeFocus).focusProperties {
                 left = s.settingsNavFocus; down = s.resolveCatFocus(); right = s.placeFocus
             }, a.onConfirmPlace)
-        HubClock()
+        HubClock(a)
     }
 }
 
 @Composable
-private fun HubClock() {
+private fun HubClock(a: HomeArgs? = null) {
     val format = remember { SimpleDateFormat("h:mm a", Locale.US) }
     var now by remember { mutableStateOf(Date()) }
     LaunchedEffect(Unit) {
         while (true) { now = Date(); delay(60_000L - now.time % 60_000L) }
+    }
+    a?.weather?.let { w ->
+        Text(V128.tempBoth(w.tempC, a.prefs.weatherPrimaryF) + " " +
+            Logic.weatherLabel(w.code), Modifier.padding(start = 10.dp),
+            fontSize = 13.sp, color = Mint, maxLines = 1)
     }
     Text(format.format(now), Modifier.padding(start = 8.dp), fontSize = 15.sp,
         color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -246,7 +255,7 @@ internal fun StoryRow(h: Headline, clip: Clip?, playing: Boolean) {
         Column(Modifier.weight(1f).padding(start = 9.dp)) {
             Text(h.title, color = Color.White, fontSize = 13.sp, lineHeight = 15.sp,
                 fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Text(listOf(h.source, Logic.relativeAge(clip?.publishedMs ?: h.publishedMs, System.currentTimeMillis())).filter { it.isNotBlank() }.joinToString(" · "), color = if (playing) Mint else C01.TextSecondary, maxLines = 1,
+            Text(listOf(h.source, V128.publishedLabel(clip?.publishedMs ?: h.publishedMs, System.currentTimeMillis())).filter { it.isNotBlank() }.joinToString(" · "), color = if (playing) Mint else C01.TextSecondary, maxLines = 1,
                 fontSize = 10.sp, lineHeight = 12.sp, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -288,8 +297,12 @@ private fun StageCaption(s: HomeState, a: HomeArgs) {
     val c = s.hero
     val live = a.liveController
     val label = when {
-        a.liveMode -> if (live?.isPlaying == true) "● LIVE   ·   ${live.engineName}" else "LIVE TV"
-        c != null -> c.sourceName + "   ·   " + Logic.categoryLabel(a.category)
+        a.liveMode -> if (live?.isPlaying == true) "● LIVE   ·   ${live.engineName}" +
+            live.qualityLabel.let { if (it.isBlank()) "" else "   ·   $it" } else "LIVE TV"
+        c != null -> c.sourceName + "   ·   " + Logic.categoryLabel(a.category) +
+            "   ·   " + V128.publishedLabel(c.publishedMs, System.currentTimeMillis()) +
+            V128.qualityLabel(s.actualQuality).let {
+                if (it.isBlank()) "" else "   ·   $it" }
         else -> Logic.categoryLabel(a.category)
     }
     val title = when {
@@ -354,15 +367,25 @@ private fun HomeTransport(s: HomeState, a: HomeArgs) {
                 a.onSavePrefs()
             }
             OverlayIconButton(s.speedLabel(s.playbackSpeed), focusName = "home-speed",
-                modifier = button("home-speed", s.speedFocus, s.ccFocus, s.refreshFocus)) {
+                modifier = button("home-speed", s.speedFocus, s.ccFocus, s.qualityFocus)) {
                 s.playbackSpeed = s.speedOptions[(s.speedOptions.indexOf(s.playbackSpeed) + 1) % s.speedOptions.size]
                 a.prefs.playbackSpeed = s.playbackSpeed
                 a.onSavePrefs()
             }
         }
+        if (!a.liveMode) {
+            val qLabel = V128.qualityLabel(s.actualQuality)
+                .ifBlank { V128.qualityLabel(s.quality) }
+            OverlayIconButton(qLabel, focusName = "home-quality",
+                modifier = button("home-quality", s.qualityFocus, s.speedFocus, s.refreshFocus)) {
+                val codes = V128.qualityOptions.map { it.first }
+                s.quality = codes[(codes.indexOf(s.quality) + 1) % codes.size]
+                s.actualQuality = ""
+            }
+        }
         OverlayIconButton("⟳", focusName = "home-refresh",
             modifier = button("home-refresh", s.refreshFocus,
-                if (a.liveMode) s.nextFocus else s.speedFocus, s.fullscreenFocus)) { a.onRefresh() }
+                if (a.liveMode) s.nextFocus else s.qualityFocus, s.fullscreenFocus)) { a.onRefresh() }
         OverlayIconButton("⛶", focusName = "home-fullscreen",
             modifier = button("home-fullscreen", s.fullscreenFocus, s.refreshFocus, s.fullscreenFocus)) {
             if (a.liveMode) s.openLiveStage() else s.retryOrExpand()
