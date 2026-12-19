@@ -108,8 +108,22 @@ private fun HomeState.focusFor(id: String): FocusRequester = when (id) {
 }
 
 private fun HomeState.remote(code: Int, a: HomeArgs): Boolean {
-    // v1.28 idle fullscreen: first input only exits, never acts.
-    if (idleFullscreen) {
+    // v1.29: long-press Up anywhere on Home = fullscreen. First press is
+    // consumed (no focus jump); short press replays on release as normal Up.
+    if (code == KeyEvent.KEYCODE_DPAD_UP && !searchMode && !fullscreen &&
+        !(a.liveMode && a.liveController?.maximized == true)) {
+        if (KeyBus.repeatCount == 0) { upPressActive = true; upHoldTriggered = false }
+        if (upPressActive && !upHoldTriggered &&
+            V129.longUpDue(KeyBus.eventTimeMs - KeyBus.downTimeMs)) {
+            upHoldTriggered = true
+            wake()
+            if (a.liveMode) openLiveStage() else fullscreen = true
+            Log.i("SreebNav", "long Up fullscreen live=${a.liveMode}")
+        }
+        return true
+    }
+    // v1.29: exit idle fullscreen ONLY by Back; other keys operate inside.
+    if (idleFullscreen && code == KeyEvent.KEYCODE_BACK) {
         idleFullscreen = false
         if (a.liveMode) {
             a.liveController?.maximized = false
@@ -149,7 +163,15 @@ internal fun HomeRemote(s: HomeState, a: HomeArgs) {
     val latest by rememberUpdatedState(a)
     DisposableEffect(s) {
         KeyBus.handler = { s.remote(it, latest) }
-        onDispose { KeyBus.handler = null }
+        KeyBus.keyUpHandler = { code, _ ->
+            if (code == KeyEvent.KEYCODE_DPAD_UP && s.upPressActive) {
+                val replay = !s.upHoldTriggered
+                s.upPressActive = false; s.upHoldTriggered = false
+                if (replay) KeyBus.replayKey?.invoke(code)
+                true
+            } else false
+        }
+        onDispose { KeyBus.handler = null; KeyBus.keyUpHandler = null }
     }
     LaunchedEffect(s.interaction, s.currentFocus, s.fullscreen, s.paused, s.playerStatus, a.liveMode, s.searchMode) {
         s.awake = true

@@ -35,7 +35,8 @@ internal fun SettingsV128(prefs: UserPrefs, onSave: () -> Unit) {
             }
         }
         Text("No remote input while watching → full screen. " +
-            "First press returns, without triggering anything.",
+            "Back returns; other keys work in full screen. " +
+            "Hold Up anywhere on Home for full screen.",
             color = C01.TextSecondary, fontSize = 13.sp,
             modifier = Modifier.padding(top = 6.dp))
 

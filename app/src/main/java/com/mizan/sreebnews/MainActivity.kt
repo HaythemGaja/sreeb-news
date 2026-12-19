@@ -59,6 +59,12 @@ object KeyBus {
     /** v1.11 mini-player controls, active only in mini control mode. */
     /** Repeat count of the current ACTION_DOWN (long-press detection). */
     var repeatCount: Int = 0
+    var downTimeMs: Long = 0L
+    var eventTimeMs: Long = 0L
+    /** ACTION_UP handler (code, heldMs); true = consumed. */
+    var keyUpHandler: ((Int, Long) -> Boolean)? = null
+    /** Replay a short press as normal input (focus move), bypassing handlers. */
+    var replayKey: ((Int) -> Unit)? = null
     /** Last remote press, for the Fanous hero-turn pause. */
     var lastInputMs: Long = 0L
 }
@@ -79,13 +85,24 @@ class MainActivity : ComponentActivity() {
         val base = window.callback
         window.callback = object : Window.Callback by base {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_UP && handledKeys.remove(event.keyCode)) return true
+                if (event.action == KeyEvent.ACTION_UP) {
+                    val held = event.eventTime - event.downTime
+                    if (KeyBus.keyUpHandler?.invoke(event.keyCode, held) == true) {
+                        handledKeys.remove(event.keyCode); return true
+                    }
+                    if (handledKeys.remove(event.keyCode)) return true
+                }
                 if (event.action == KeyEvent.ACTION_DOWN && handleRemoteKey(event)) {
                     handledKeys.add(event.keyCode)
                     return true
                 }
                 return base.dispatchKeyEvent(event)
             }
+        }
+        KeyBus.replayKey = { code ->
+            val now = android.os.SystemClock.uptimeMillis()
+            base.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0))
+            base.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0))
         }
         setContent { SreebApp(appActive) }
     }
@@ -104,6 +121,8 @@ class MainActivity : ComponentActivity() {
     private fun handleRemoteKey(event: KeyEvent): Boolean {
         KeyBus.lastInputMs = System.currentTimeMillis()
         KeyBus.repeatCount = event.repeatCount
+        KeyBus.downTimeMs = event.downTime
+        KeyBus.eventTimeMs = event.eventTime
         val code = event.keyCode
         // Holding Back may not walk multiple screens; other controls retain key repeat.
         if (code == KeyEvent.KEYCODE_BACK && event.repeatCount > 0) return code in handledKeys
@@ -897,6 +916,8 @@ class HomeState(prefs: UserPrefs) {
     var actualQuality by mutableStateOf("")
     val qualityFocus = FocusRequester()
     var idleFullscreen by mutableStateOf(false)
+    var upPressActive = false
+    var upHoldTriggered = false
     var preIdleFocus: FocusRequester? = null
     var searchMode by mutableStateOf(false)
     var searchQuery by mutableStateOf("")
@@ -2182,7 +2203,7 @@ fun SettingsScreen(
                 Text(diag, color = C01.TextDim, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 14.dp))
                 Text(
-                    "Sreeb سريب v1.28 — clips play in YouTube's official player " +
+                    "Sreeb سريب v1.29 — clips play in YouTube's official player " +
                         "from official channels; live channels from the " +
                         "iptv-org public directory; headlines from publisher " +
                         "RSS. Account optional; session stays on this TV.",
